@@ -1,6 +1,7 @@
 # Only the files listed here are tracked. Models, voices, logs and personal settings stay on the PC.
 /*
 !/.gitignore
+!/LICENSE
 !/README.md
 !/CLAUDE.md
 !/JARVIS.md

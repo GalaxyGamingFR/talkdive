@@ -60,3 +60,7 @@ Needs Windows, Python 3.12, and Claude Code signed in. T3 Code is needed for dic
 - The tests are described in `CLAUDE.md`.
 
 Not affiliated with OpenAI or Anthropic.
+
+## License
+
+MIT, see `LICENSE`. The speech models you download have their own licenses.
