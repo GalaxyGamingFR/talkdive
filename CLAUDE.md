@@ -11,11 +11,14 @@
 - `speech.py`: Jarvis's voice, from ElevenLabs. When that fails (offline, used up) Kokoro on this PC speaks and the log says
   why; after that the Windows voice. `speech.py george "text"` plays one, `speech.py local:george "text"` a Kokoro one.
   Kokoro silently skips words missing from its lexicons, so `readable` respells them.
-- `eyes.py`: reads the words on the screen with Windows' own text recognition (0.2 s, no AI, no internet).
+- `eyes.py`: finds words on the screen, read by the system's own text recognition (0.2 s, no AI, no internet).
 - `reel.py`: live video. Records the screen into memory (never to disk) and makes timed filmstrips of it.
 - `overlay.py`: the orb and caption at the top, the glow around the mouse, what `draw` draws, and Esc twice to
   stop. It is hidden from screenshots, so Claude sees the real screen (`JARVIS_SHOW_IN_SCREENSHOTS=1` shows it).
 - `DictationMute.exe` holds F24 while T3 Code records (Discord's push to mute); a Jarvis session does the same.
+- `system.py` loads `on_windows.py` or `on_mac.py`. Both have the same names, and everything that depends on the system
+  belongs there. On a Mac `overlay.py` runs as a program of its own, because only a main thread may show windows there, and
+  coordinates are points. `JARVIS.mac.md` is added to the prompt.
 - `settings.py` reads `settings.json`. Anything personal goes there or in the `.local.md` files, which are not in the repo.
 
 ## Speed
@@ -52,7 +55,8 @@ the log and add what it heard to `NAME` in `Jarvis.py`.
 
 ## Tests
 
-Run with `venv\Scripts\python.exe`. Without AI: `test\aim.py` (input safety), `test\off.py` (ending a session; `off.py words`
+GitHub Actions runs `test\real_mac.py` on real Macs; push a branch to test Mac changes. It moves the mouse and types.
+On Windows, run with `venv\Scripts\python.exe`. Without AI: `test\aim.py` (input safety), `test\off.py` (ending a session; `off.py words`
 checks only the phrases), `test\talk.py` (acts while talking), `test\see.py` (finds words, notices change), `test\short.py`,
 `test\session.py`, `test\monitors.py`, `test\bar.py`, `test\video.py` (add `claude` for a real session). `test\check.py` needs
 spoken clips (`.wav`) in `test`. `test\live.py "request"` sends a real request, typed. `test\voice.py` uses ElevenLabs.
