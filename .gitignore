@@ -1,0 +1,15 @@
+# Only the files listed here are tracked. Models, voices, logs and personal settings stay on the PC.
+/*
+!/.gitignore
+!/README.md
+!/CLAUDE.md
+!/JARVIS.md
+!/requirements.txt
+!/settings.example.json
+!/*.py
+!/*.cs
+!/test/
+/test/*
+!/test/*.py
+__pycache__/
+*.local.md

@@ -1,0 +1,12 @@
+{
+  "claude": "~/.local/bin/claude.exe",
+  "claude_config_dir": null,
+  "elevenlabs_env": ".env",
+  "agents": {
+    "claude": ["claudeAgent", "claude-opus-5-6"]
+  },
+  "app_aliases": {
+    "browser": "firefox",
+    "minecraft": "minecraft launcher"
+  }
+}
