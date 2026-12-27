@@ -29,6 +29,18 @@ class PretendBrain:
     log = staticmethod(lambda t: None)
     warm = staticmethod(lambda: None)
 
+    guessed = None
+
+    def guess(self, words):
+        self.guessed = words
+
+    def confirm(self):
+        words, self.guessed = self.guessed, None
+        self.ask(words)
+
+    def drop(self):
+        self.guessed = None
+
     def ask(self, words, prompt=None):
         self.busy = True
         events.append("ask: " + words)

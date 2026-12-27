@@ -245,8 +245,11 @@ def say(text, stopped=lambda: False, voice=None):
     # The sound mapper always plays on what is the default output right now, also after headphones were plugged in.
     device = next((i for i, d in enumerate(sd.query_devices())
                    if d["max_output_channels"] and "sound mapper" in d["name"].lower()), None)
-    out = None
+    # Opening the speakers takes 0.2 s, so do it while the voice is being made. Both voices use this rate.
+    out, opened = None, CLOUD_RATE
     try:
+        out = sd.OutputStream(samplerate=opened, channels=1, dtype="float32", device=device)
+        out.start()
         while True:
             try:
                 a = ready.get(timeout=0.1)
@@ -259,15 +262,16 @@ def say(text, stopped=lambda: False, voice=None):
             if isinstance(a, Exception):
                 raise a
             samples, rate = a
-            if out is None:
+            if rate != opened:
+                out.close()
+                opened = rate
                 out = sd.OutputStream(samplerate=rate, channels=1, dtype="float32", device=device)
                 out.start()
             for i in range(0, len(samples), rate // 10):
                 if stopped():
                     return out.abort()
                 out.write(samples[i:i + rate // 10].reshape(-1, 1))
-        if out:
-            out.stop()  # waits until everything was played
+        out.stop()  # waits until everything was played
     finally:
         end.set()
         if out:

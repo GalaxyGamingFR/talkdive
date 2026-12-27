@@ -27,6 +27,11 @@ Claude's first word takes about as long with a screenshot as without one, so ext
 The screen goes along with each request, speech is recognised in the first short pause, `pc.settle` returns as soon as
 the screen is still, and `watch` sends several frames over time. Smaller models are a little faster but guess positions.
 
+A simple answer took about 2.6 s from the last word (2026-12-26): 1.0 s of waiting to be sure the user was finished, 0.14 s
+screenshot, 0.75 to 1.1 s Claude, 0.2 s ElevenLabs, 0.2 s opening the speakers, 0.2 s in their buffer. So `Brain.guess` sends a
+sentence that sounds finished 0.4 s before that wait ends. Its answer is kept back and `tools.py` holds every action (`guess` in
+`pc-state.json`) until `confirm`; if the user goes on, `drop` takes it back. The speakers open while the voice is being made.
+
 ## Hearing
 
 Requests go through Parakeet 0.6b v2 (about 700 MB while in use). It waits 1 s of quiet after a whole sentence and 2 s
@@ -60,4 +65,4 @@ GitHub Actions runs `test\real_mac.py` on real Macs; push a branch to test Mac c
 On Windows, run with `venv\Scripts\python.exe`. Without AI: `test\aim.py` (input safety), `test\wake.py` (misheard name, lost and new mics), `test\off.py` (ending a session; `off.py words`
 checks only the phrases), `test\talk.py` (acts while talking), `test\see.py` (finds words, notices change), `test\short.py`,
 `test\session.py`, `test\monitors.py`, `test\bar.py`, `test\video.py` (add `claude` for a real session). `test\check.py` needs
-spoken clips (`.wav`) in `test`. `test\live.py "request"` sends a real request, typed. `test\voice.py` uses ElevenLabs.
+spoken clips (`.wav`) in `test`. `test\live.py "request"` sends a real request, typed. `test\early.py`: real Claude, nothing said or done before `confirm`. `test\voice.py` uses ElevenLabs.

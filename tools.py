@@ -407,7 +407,20 @@ CALLS = {
 }
 
 
+def allowed():
+    """Jarvis.py sends a request in the pause that probably ends it. Do nothing until the user really was finished."""
+    end = time.time() + 60
+    while time.time() < end:
+        guess = pc.state().get("guess")
+        if guess != "wait":
+            return guess is None
+        time.sleep(0.02)
+    return False
+
+
 def call(name, args):
+    if not allowed():
+        return {"content": [{"type": "text", "text": "Not done: the user is still talking. End your turn."}], "isError": True}
     try:
         out = CALLS[name](**args)
         content, error = out if isinstance(out, tuple) else ([{"type": "text", "text": str(out)}], False)

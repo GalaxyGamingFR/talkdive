@@ -186,6 +186,14 @@ class Recording:
                   else 0.6 if OPEN.match(words) else 1.0)
         return words if self.quiet > enough - 0.01 else None
 
+    def likely(self):
+        """The request, if this pause is probably its end. Claude can start on it while we wait to be sure."""
+        if self.text is None or self.given or self.leave or not self.text.rstrip().endswith((".", "?", "!")):
+            return None
+        words = request(self.text)
+        if len(words.split()) < 2 or any(p.search(words) for p in (NOISE, STOP, OPEN, LONG, OPEN_ENDED)):
+            return None
+        return words
 
     def read_ahead(self, length):
         """Recognise what was said so far, in the background, while the user goes on talking."""
@@ -227,6 +235,10 @@ def same_start(text, start):
     return a[:len(b)] == b
 
 
+def same(a, b):
+    return same_start(a, b) and same_start(b, a)
+
+
 TOOLS = os.path.join(HERE, "tools.py")
 
 
@@ -241,6 +253,12 @@ class Brain:
         self.busy = self.speaking = False
         self.off = False       # Claude understood that the session should end
         self.used = self.asked = 0.0
+        self.guessed = None    # a request sent before it was certain that the user had finished, see guess()
+        self.held = None       # Claude's answer to it, if that came first
+        self.dropped = False   # a guess was taken back, which Claude has to be told
+        self.ignore = 0.0      # until then, what Claude sends belongs to a guess that was taken back
+        self.quiet_since = 0.0 # when the user stopped talking, for the log
+        self.turn = threading.RLock()
         self.reel, self.live = None, False
         self.lock = threading.Lock()
 
@@ -271,9 +289,40 @@ class Brain:
         self.proc.stdin.write(json.dumps(message) + "\n")
         self.proc.stdin.flush()
 
-    def ask(self, words, prompt=None):
+    def guess(self, words):
+        """Send a request that is probably finished. Nothing is said or done on the PC until confirm()."""
+        with self.turn:
+            self.guessed, self.held = words, None
+        self.ask(words, hold="wait")
+
+    def confirm(self):
+        """The user really was finished."""
+        with self.turn:
+            held, self.guessed, self.held = self.held, None, None
+            pc.save(guess=None)
+        if held:
+            background(self.finish, held)
+
+    def drop(self):
+        """The user went on talking: take the guess back."""
+        with self.turn:
+            if self.guessed is None:
+                return
+            answered, self.guessed, self.held = self.held, None, None
+            self.busy = self.live = False
+            self.dropped = True
+            pc.save(guess="no")  # tools.py refuses what it was holding back
+            if not answered and self.proc and self.proc.poll() is None:
+                self.ignore = time.time() + 3
+                self.write({"type": "control_request", "request_id": f"drop{time.time()}", "request": {"subtype": "interrupt"}})
+
+    def ask(self, words, prompt=None, hold=None):
         self.warm()
         prompt = prompt or words
+        if self.dropped:
+            self.dropped = False
+            prompt = "[The user had not finished. Forget the message before this one.] " + prompt
+        pc.save(guess=hold)
         content = [{"type": "text", "text": prompt}]
         # Send the screen along, which saves Claude a round trip to look at it. Not while it works (it is looking
         # already), nor for prompts to other agents (they don't need it).
@@ -312,6 +361,7 @@ class Brain:
                 {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": pc.jpeg(reel.strip(frames, now))}}]
 
     def interrupt(self):
+        self.drop()
         open(pc.STOP, "w").close()  # stops the hands and the voice at once
         overlay.show("done", "Stopped")
         if self.busy and self.proc.poll() is None:
@@ -326,6 +376,10 @@ class Brain:
                 continue
             kind = m.get("type")
             self.id = m.get("session_id") or self.id
+            if kind in ("assistant", "result") and time.time() < self.ignore:
+                if kind == "result":  # the end of a guess that was taken back
+                    self.ignore = 0.0
+                continue
             if kind == "assistant":
                 self.busy = True
                 for part in m["message"]["content"]:
@@ -334,27 +388,38 @@ class Brain:
                         self.talk(text)
                         text = ""
                     if part["type"] == "text" and part["text"].strip(" .") and "[off]" not in part["text"].lower():
-                        overlay.show("working", part["text"])
+                        if self.guessed is None:
+                            overlay.show("working", part["text"])
                         text = part["text"]
             elif kind == "result":
-                if "[off]" in str(m.get("result")).lower():
-                    self.off, m["result"] = True, ""
-                self.busy, self.used, self.live, text = False, time.time(), False, ""
-                self.log(f"hey Jarvis: finished in {time.time() - self.asked:.1f} s ({m.get('subtype')}, {m.get('num_turns')} turns)")
-                if not os.path.exists(pc.STOP):
-                    failed = m.get("is_error")
-                    if failed:
-                        self.log("hey Jarvis failed: " + str(m.get("result"))[:300])
-                    self.say("Sorry, that didn't work." if failed else m.get("result") or "")
+                text = ""
+                with self.turn:
+                    if self.guessed is not None:  # keep it until it is certain that the user had finished
+                        self.held = m
+                        continue
+                self.finish(m)
         if self.proc is proc:
             if self.busy:
                 self.log("hey Jarvis failed: the Claude session ended")
                 self.say("Sorry, Claude stopped working.")
             self.busy = False
 
+    def finish(self, m):
+        """Claude is done with a request: say its answer."""
+        if "[off]" in str(m.get("result")).lower():
+            self.off, m["result"] = True, ""
+        self.busy, self.used, self.live = False, time.time(), False
+        self.log(f"hey Jarvis: finished in {time.time() - self.asked:.1f} s, {time.time() - self.quiet_since:.1f} s after the "
+                 f"last word ({m.get('subtype')}, {m.get('num_turns')} turns)")
+        if not os.path.exists(pc.STOP):
+            failed = m.get("is_error")
+            if failed:
+                self.log("hey Jarvis failed: " + str(m.get("result"))[:300])
+            self.say("Sorry, that didn't work." if failed else m.get("result") or "")
+
     def talk(self, text):
         """Speak in the middle of the work, only while it watches live. Watching goes on meanwhile."""
-        if self.live and text.strip(" .") and not self.speaking and not os.path.exists(pc.STOP):
+        if self.live and self.guessed is None and text.strip(" .") and not self.speaking and not os.path.exists(pc.STOP):
             self.speaking = True
             background(self.say, text)
 
@@ -405,6 +470,7 @@ def converse(ears, brain, det, hops, wants_dictation, mute=lambda on: None, call
     try:
         return listen(ears, brain, det, hops, wants_dictation, noise, mute, call)
     finally:
+        brain.drop()
         overlay.set_session(False)
         mute(False)
         call.stop()
@@ -415,6 +481,7 @@ def listen(ears, brain, det, hops, wants_dictation, noise, mute, call):
     rec, first, before, last = Recording(ears, det.audio, noise), True, [], time.time()
     det.clear()  # or it would hear the same "hey Jarvis" again when it goes back to waiting for one
     closing, waiting = False, []  # closing: only finish the work, then end
+    guesses = 0
     while True:
         hop = hops()
         brain.reel.touch()
@@ -465,12 +532,30 @@ def listen(ears, brain, det, hops, wants_dictation, noise, mute, call):
         if words is None:
             part = rec.ready_part()
             if part:
+                brain.drop()
                 first = False
                 brain.log("hey Jarvis: started on a part while still listening")
                 rec.done.append(run(part, brain, talking=True))
+                continue
+            likely = rec.likely()
+            if likely and brain.guessed is not None and not same(likely, brain.guessed):
+                brain.drop()  # there was more to come
+            if likely and brain.guessed is None and not brain.busy and guesses < 2:
+                guesses += 1
+                if os.path.exists(pc.STOP):
+                    os.remove(pc.STOP)
+                try:
+                    brain.guess(likely)
+                except Exception as e:  # then it is simply asked at the end
+                    brain.log(f"could not start early: {type(e).__name__} {e}")
+                    brain.drop()
             continue
         given, done, leave = rec.given, [d for d in rec.done if d], rec.leave
-        rec, before = None, []
+        brain.quiet_since = time.time() - rec.quiet
+        right = brain.guessed is not None and not leave and same(words, brain.guessed)
+        if not right:
+            brain.drop()
+        rec, before, guesses = None, [], 0
         if leave and leaving(words):
             brain.log(f"hey Jarvis: told to end ({leave})")
             if leave == "off" or not brain.busy:
@@ -489,8 +574,12 @@ def listen(ears, brain, det, hops, wants_dictation, noise, mute, call):
         if STOP.match(words) and not brain.busy:  # nothing to stop but the session itself
             return overlay.show("done", "Off")
         closing = bool(leave)
-        brain.log("hey Jarvis: heard a request" + (" while working" if brain.busy else ""))
-        run(words, brain, given=given, done=done)
+        brain.log("hey Jarvis: heard a request" + (", already started" if right else " while working" if brain.busy else ""))
+        if right:
+            overlay.show("working", words)
+            brain.confirm()
+        else:
+            run(words, brain, given=given, done=done)
 
 
 def run(words, brain, talking=False, given="", done=()):
