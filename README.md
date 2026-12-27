@@ -78,7 +78,7 @@ To be muted in Discord while you talk to Jarvis, bind F24 (F20 on a Mac) to push
 ## Mac status
 
 GitHub's Macs run `test/real_mac.py` on macOS 15 and 26 after every change: screenshots, reading words, mouse, keyboard, apps,
-the orb, and recognising a spoken "hey Jarvis" request. Not tried on a Mac yet: a real microphone, several monitors, Discord
+the orb, and recognising a spoken "hey Jarvis" request. Not tried on a Mac yet: a live session with Claude, a real microphone, several monitors, Discord
 muting, and dictation into T3 Code. Reports are welcome.
 
 ## Good to know
