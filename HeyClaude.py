@@ -73,6 +73,10 @@ class Detector:
         self.audio = np.zeros(0, "f4")
         self.pending = 0       # checks left in which a pause confirms a "bye Claude" just heard
 
+    @staticmethod
+    def wakes(text):
+        return bool(PHRASE["hey"].search(text) or Jarvis.JARVIS.search(text))
+
     def feed(self, hop, recording):
         """Add one hop of audio; return "hey", "bye" or "jarvis" if it was just said."""
         self.audio = np.r_[self.audio, hop][-WINDOW:]
@@ -94,7 +98,12 @@ class Detector:
             self.empty += 1
             if self.backup:
                 text = self.backup.glance(x)
-                self.saved += bool(PHRASE["hey"].search(text) or Jarvis.JARVIS.search(text))
+                self.saved += self.wakes(text)
+        elif not recording and self.backup and NEAR.search(text) and not self.wakes(text):
+            again = self.backup.glance(x)  # the small model writes "hey Java" for "hey Jarvis"
+            if self.wakes(again):
+                self.saved += 1
+                text = again
         found = PHRASE["bye" if recording else "hey"].search(text)
         if found and not recording:
             return "hey"
@@ -171,8 +180,13 @@ def toggle(want):
     log(("hey Claude: " if want else "bye Claude: ") + result)
 
 
-def open_mics(sd, asr, blocks, streams, ears=None):
-    """Open the default mic plus other safe ones; returns {device index: (name, Detector)}."""
+def open_mics(sd, asr, blocks, streams, ears, heard):
+    """Open the default mic plus other safe ones; returns {device index: (name, Detector)}.
+    `heard` gets the time each one last sent audio."""
+    def arrived(i, data):
+        heard[i] = time.time()
+        blocks.put((i, data[:, 0].copy()))
+
     mics = {}
     default = sd.query_devices(kind="input")["name"]
     for i, d in enumerate(sd.query_devices()):
@@ -182,7 +196,8 @@ def open_mics(sd, asr, blocks, streams, ears=None):
             continue
         try:
             st = sd.InputStream(samplerate=RATE, channels=1, dtype="float32", blocksize=BLOCK, device=i,
-                                callback=lambda data, *_, i=i: blocks.put((i, data[:, 0].copy())))
+                                callback=lambda data, *_, i=i: arrived(i, data))
+            heard[i] = time.time()
             st.start()
             streams.append(st)
             mics[i] = (d["name"], Detector(asr, ears))
@@ -217,9 +232,8 @@ def jarvis(ears, brain, mic, det, blocks):
         mute(False)
 
 
-def listen(mics, blocks, ears, brain):
-    seen = dict.fromkeys(mics, time.time())
-    status = time.time()
+def listen(mics, blocks, ears, brain, heard):
+    status = looked = time.time()
     plugged = system.mics()
     got = {j: [] for j in mics}
     while True:
@@ -233,7 +247,6 @@ def listen(mics, blocks, ears, brain):
             if sum(map(len, hops)) < HOP:
                 continue
             got[j] = []
-            seen[j] = time.time()
             said = mics[j][1].feed(np.concatenate(hops), recording)
             if said:
                 if said == "jarvis":
@@ -244,15 +257,18 @@ def listen(mics, blocks, ears, brain):
                     det.clear()
                 while not blocks.empty():
                     blocks.get()
-                seen = dict.fromkeys(mics, time.time())
                 got = {j: [] for j in mics}
                 break
-        if time.time() - min(seen.values()) > 5:
-            raise RuntimeError("a microphone stopped sending audio")
-        if time.time() - status > 60:
-            status = time.time()
+        # By when audio arrived, not when it was looked at: a slow PC is no reason to reopen the mics.
+        for j in mics:
+            if time.time() - heard[j] > 5:
+                raise RuntimeError(f"{mics[j][0]} stopped sending audio")
+        if time.time() - looked > 2:
+            looked = time.time()
             if system.mics() != plugged:  # e.g. the wireless mic is back
                 raise RuntimeError("a microphone was plugged in or out")
+        if time.time() - status > 60:
+            status = time.time()
             speech.rest()
             brain.rest()
             if any(det.checks for _, det in mics.values()):
@@ -273,14 +289,14 @@ def main():
     brain = Jarvis.Brain(log)
     overlay.start()
     while True:
-        streams, blocks = [], queue.Queue()
+        streams, blocks, heard, began = [], queue.Queue(), {}, time.time()
         try:
-            listen(open_mics(sd, asr, blocks, streams, ears), blocks, ears, brain)
+            listen(open_mics(sd, asr, blocks, streams, ears, heard), blocks, ears, brain, heard)
         except Exception as e:  # mic unplugged or stalled: reopen
             log(f"mic error, retrying: {type(e).__name__} {e}")
         for st in streams:
             st.close()
-        time.sleep(5)
+        time.sleep(1 if time.time() - began > 20 else 5)  # soon, unless it keeps failing
         sd._terminate(); sd._initialize()
 
 

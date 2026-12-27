@@ -31,7 +31,8 @@ the screen is still, and `watch` sends several frames over time. Smaller models 
 
 Requests go through Parakeet 0.6b v2 (about 700 MB while in use). It waits 1 s of quiet after a whole sentence and 2 s
 after an unfinished one. The wake phrase uses tiny Moonshine, which returns nothing for most short "hey Claude"s said alone,
-so then Parakeet looks at the same audio (`Ears.glance`); it therefore stays loaded all the time. Look for "near miss" in
+so then Parakeet looks at the same audio (`Ears.glance`); it therefore stays loaded all the time.
+It also looks again when the small model hears a near miss ("hey Java"). Look for "near miss" in
 the log and add what it heard to `NAME` in `Jarvis.py`.
 
 ## Acting early and watching
@@ -56,7 +57,7 @@ the log and add what it heard to `NAME` in `Jarvis.py`.
 ## Tests
 
 GitHub Actions runs `test\real_mac.py` on real Macs; push a branch to test Mac changes. It moves the mouse and types.
-On Windows, run with `venv\Scripts\python.exe`. Without AI: `test\aim.py` (input safety), `test\off.py` (ending a session; `off.py words`
+On Windows, run with `venv\Scripts\python.exe`. Without AI: `test\aim.py` (input safety), `test\wake.py` (misheard name, lost and new mics), `test\off.py` (ending a session; `off.py words`
 checks only the phrases), `test\talk.py` (acts while talking), `test\see.py` (finds words, notices change), `test\short.py`,
 `test\session.py`, `test\monitors.py`, `test\bar.py`, `test\video.py` (add `claude` for a real session). `test\check.py` needs
 spoken clips (`.wav`) in `test`. `test\live.py "request"` sends a real request, typed. `test\voice.py` uses ElevenLabs.
