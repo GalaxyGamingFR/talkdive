@@ -68,10 +68,9 @@ if "speech" in sys.argv:
         return f"{sum(made):.1f} s of speech"
     sys.exit(len(failed))
 
-import overlay, pc, system, tools
-overlay_shown = overlay.show
+import on_mac, overlay, pc, tools
 print("macOS", ".".join(map(str, __import__("platform").mac_ver()[0].split("."))), "monitors", pc.monitors())
-print("accessibility", system.AX.AXIsProcessTrusted(), "screen", system.Quartz.CGPreflightScreenCaptureAccess())
+print("accessibility", on_mac.AX.AXIsProcessTrusted(), "screen", on_mac.Quartz.CGPreflightScreenCaptureAccess())
 AREA = pc.monitors()[0]
 
 
@@ -96,8 +95,12 @@ def _():
 @check("own input does not count as the user's")
 def _():
     pc.send(*pc.key_events(["shift"])[0], *pc.key_events(["shift"])[1])
-    time.sleep(0.05)
-    assert pc.idle_ms(0) > 1200, pc.idle_ms(0)
+    pc.done()
+    assert pc.idle_ms(pc.state()["ours"]) > 1200, pc.idle_ms(pc.state()["ours"])
+    pc.set_cursor(450, 300)  # stands in for the user: not reported with done()
+    time.sleep(0.2)
+    assert pc.idle_ms(pc.state()["ours"]) < 1200
+    time.sleep(1.3)
 
 
 @check("open TextEdit by name")
@@ -117,8 +120,8 @@ def _():
     out, bad = tools.computer([{"do": "type", "text": "Zebra Lantern\nwalrus é ✓"}, {"do": "wait_text", "text": "Zebra Lantern", "amount": 8}])
     pc.grab(AREA).save("mac-2-typed.png")
     assert not bad, out[0]["text"]
-    app = system.AX.AXUIElementCreateApplication(pc.front()[1])
-    text = system._ask(system._ask(app, "AXFocusedUIElement"), "AXValue")
+    app = on_mac.AX.AXUIElementCreateApplication(pc.front()[1])
+    text = on_mac._ask(on_mac._ask(app, "AXFocusedUIElement"), "AXValue")
     assert text == "Zebra Lantern\nwalrus é ✓", repr(text)
     return out[0]["text"]
 
@@ -142,8 +145,8 @@ def _():
     (a, b), (c, d) = at(x - 60, y), at(x + 200, y)
     out, bad = tools.computer([{"do": "drag", "x": a, "y": b, "to_x": c, "to_y": d}])
     assert not bad, out[0]["text"]
-    app = system.AX.AXUIElementCreateApplication(pc.front()[1])
-    picked = system._ask(system._ask(app, "AXFocusedUIElement"), "AXSelectedText")
+    app = on_mac.AX.AXUIElementCreateApplication(pc.front()[1])
+    picked = on_mac._ask(on_mac._ask(app, "AXFocusedUIElement"), "AXSelectedText")
     assert picked and "Castle" in picked, repr(picked)
 
 
@@ -165,8 +168,8 @@ def _():
 def _():
     out, bad = tools.computer([{"do": "key", "text": "cmd+a"}, {"do": "key", "text": "backspace"}])
     assert not bad, out[0]["text"]
-    app = system.AX.AXUIElementCreateApplication(pc.front()[1])
-    assert not system._ask(system._ask(app, "AXFocusedUIElement"), "AXValue")
+    app = on_mac.AX.AXUIElementCreateApplication(pc.front()[1])
+    assert not on_mac._ask(on_mac._ask(app, "AXFocusedUIElement"), "AXValue")
 
 
 @check("live video notices movement")
@@ -186,14 +189,14 @@ def _():
     overlay.draw([AREA[0], AREA[1], AREA[2], AREA[3]], [{"kind": "box", "x": 300, "y": 300, "to_x": 700, "to_y": 500, "color": "purple"}], 20)
     time.sleep(2)
     subprocess.run(["screencapture", "-x", "mac-3-overlay.png"], check=True)
-    system._filters.clear()
+    on_mac._filters.clear()
     hidden = np.asarray(pc.grab(AREA), int)
     pc.grab(AREA).save("mac-4-hidden.png")
     os.environ["JARVIS_SHOW_IN_SCREENSHOTS"] = "1"
-    system._filters.clear()
+    on_mac._filters.clear()
     shown = np.asarray(pc.grab(AREA), int)
     del os.environ["JARVIS_SHOW_IN_SCREENSHOTS"]
-    system._filters.clear()
+    on_mac._filters.clear()
     purple = lambda a: int((abs(a - np.array([0x8e, 0x6f, 0xd8])).max(axis=2) < 30).sum())
     assert purple(shown) > purple(clean) + 1000, ("not on the screen", purple(clean), purple(shown))
     assert purple(hidden) < purple(clean) + 300, ("Claude would see it", purple(clean), purple(hidden))
@@ -215,13 +218,13 @@ def _():
 
 @check("who uses the microphone")
 def _():
-    return f"{system.mic_users()}, devices {system.mics()}"
+    return f"{on_mac.mic_users()}, devices {on_mac.mics()}"
 
 
 @check("plain voice, and stopping it")
 def _():
     t = time.time()
-    system.plain_voice("This is a rather long sentence that will be cut off in the middle.", lambda: time.time() - t > 0.8)
+    on_mac.plain_voice("This is a rather long sentence that will be cut off in the middle.", lambda: time.time() - t > 0.8)
     assert time.time() - t < 3
 
 
@@ -229,7 +232,7 @@ def _():
 def _():
     import HeyClaude, callcheck
     assert HeyClaude.press(HeyClaude.DICTATION) == "window not found"  # T3 Code is not on this Mac
-    system.permissions()
+    on_mac.permissions()
 
 
 print("FAILED: " + ", ".join(failed) if failed else "all ok")

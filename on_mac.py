@@ -79,12 +79,15 @@ def permissions():
 # ---- mouse and keyboard
 
 def last_input():
-    return 0  # not needed: our own input does not count as the user's below
+    """When the mouse or keyboard was last used, in milliseconds."""
+    ago = Quartz.CGEventSourceSecondsSinceLastEventType(Quartz.kCGEventSourceStateHIDSystemState, 0xFFFFFFFF)
+    return round((time.time() - ago) * 1000)
 
 
 def idle_ms(ours):
-    """Milliseconds since the user last touched the mouse or keyboard. Only real devices count, not send()."""
-    return 1000 * Quartz.CGEventSourceSecondsSinceLastEventType(Quartz.kCGEventSourceStateHIDSystemState, 0xFFFFFFFF)
+    """Milliseconds since the user last touched the mouse or keyboard; our own input, last at `ours`, does not count."""
+    last = last_input()
+    return 1 << 30 if abs(last - ours) < 80 else time.time() * 1000 - last
 
 
 _held = None  # the mouse button that is down
@@ -324,6 +327,11 @@ def title(window):
 
 def windows():
     return [(w["kCGWindowNumber"], _title(w)) for w in _windows() if w.get("kCGWindowName")]
+
+
+def is_app(pid, name):
+    """Whether that process is the app that was opened under this name."""
+    return process_name(pid) == name.lower()
 
 
 def raise_window(window):

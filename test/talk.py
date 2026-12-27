@@ -48,7 +48,7 @@ class PretendBrain:
 
 events = []
 overlay.show = lambda *a: None
-J.sound = lambda name: None
+J.sound = lambda: None
 pc.open_app = lambda name: events.append((clock(), "OPENED " + name)) or name
 ears = J.Ears(H.Detector.load)
 ears.warm()

@@ -52,7 +52,7 @@ for n, t in enumerate(said):
 
 shown = []
 overlay.show = lambda kind, text: shown.append(text)
-J.sound = lambda name: None
+J.sound = lambda: None
 J.background = lambda fn, *args: None
 J.reel.Reel = lambda *a: types.SimpleNamespace(touch=lambda: None, stop=lambda: None)
 asr, ears = H.Detector.load(), J.Ears(H.Detector.load)

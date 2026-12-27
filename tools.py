@@ -109,12 +109,14 @@ def look_at(n):
     pc.capture()
 
 
-def wait_for_new_front(before, seconds=6):
+def wait_for_new_front(before, seconds=6, app=""):
     """After opening something: aim at the window that comes up."""
     global aim
     end = time.time() + seconds
     while time.time() < end and not os.path.exists(pc.STOP):
-        if pc.front()[0] not in (before[0], 0) and pc.title(pc.front()[0]):
+        window, process = pc.front()
+        there = pc.is_app(process, app) if app else None
+        if there or there is None and window not in (before[0], 0) and pc.title(window):
             time.sleep(0.4)
             aim = pc.front()
             return
@@ -227,7 +229,7 @@ def step(s):
             name = pc.open_app(s["text"])
             if not name:
                 raise ValueError(f"no app called {s['text']!r}")
-            wait_for_new_front(before)
+            wait_for_new_front(before, app=name)
             return "opened " + name + ("" if aim else ", but no new window came up yet: look first")
         elif do == "focus":
             if not pc.focus(s["text"]):

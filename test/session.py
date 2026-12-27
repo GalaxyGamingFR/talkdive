@@ -39,7 +39,7 @@ class PretendBrain:
 
 
 overlay.show = lambda *a: None
-J.sound = lambda name: None
+J.sound = lambda: None
 ears, det = J.Ears(H.Detector.load), H.Detector()
 while det.feed(np.concatenate([next(hops) for _ in range(4)]), False) != "jarvis":
     pass

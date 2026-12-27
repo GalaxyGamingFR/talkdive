@@ -226,6 +226,10 @@ def windows():
     return found
 
 
+def is_app(pid, name):
+    """Apps run under other names than the Start menu gives them, so there is no telling: None."""
+
+
 def raise_window(window):
     """Bring it to the front. Returns whether that worked."""
     hwnd = wintypes.HWND(window)
