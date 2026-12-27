@@ -1,9 +1,10 @@
 """Every monitor can be looked at, and two processes can use the state file without wiping each other. No input is sent."""
 import os, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import ctypes, tempfile
-ctypes.windll.shcore.SetProcessDpiAwareness(2)
-import overlay, pc, tools
+import tempfile
+import overlay, pc, system
+import tools
+system.start_process()
 overlay.show = lambda *a: None
 pc.STATE = os.path.join(tempfile.gettempdir(), "jarvis-test-state.json")
 if len(sys.argv) > 1:

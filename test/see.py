@@ -1,7 +1,6 @@
 """Local eyes: find words that appear later, and notice a change. Shows a small window, does not touch the mouse."""
-import ctypes, os, sys, time
+import os, sys, time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-ctypes.windll.shcore.SetProcessDpiAwareness(2)
 
 if "window" in sys.argv:
     import tkinter as tk
@@ -19,6 +18,7 @@ if "window" in sys.argv:
     sys.exit()
 
 import subprocess, pc, tools
+pc.start_process()
 pc.see()
 subprocess.Popen([sys.executable, __file__, "window"])
 t = time.time()

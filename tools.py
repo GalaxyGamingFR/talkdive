@@ -1,10 +1,9 @@
 """The only things the Jarvis session can do, served to it over MCP (newline-delimited JSON-RPC on stdio)."""
-import ctypes, json, os, re, sqlite3, subprocess, sys, time
+import json, os, re, sqlite3, subprocess, sys, time
 import math
 import eyes, overlay, pc, reel, settings
 
-T3 = os.path.expanduser(r"~\.t3\bin\t3.cmd")
-STATE_DB = os.path.expanduser(r"~\.t3\userdata\statev2.sqlite")
+STATE_DB = os.path.expanduser("~/.t3/userdata/statev2.sqlite")
 AGENTS = {  # provider, model
     "claude": ("claudeAgent", "claude-opus-5-6"),
     "gemini": ("antigravity", "gemini-4-neon"),
@@ -72,10 +71,10 @@ TOOLS = [
 
 # Typing here would mean prompting the wrong thread, or running commands from misheard words.
 NO_TYPING = ("t3 code", "windowsterminal", "powershell", "pwsh", "cmd.exe", "conhost", "openconsole", "wezterm",
-             "alacritty")
+             "alacritty", "terminal", "iterm", "ghostty", "kitty", "warp", "hyper")
 # Games with anti-cheat: input from a program can get the account banned, so never send any there.
 NO_INPUT = ("valorant", "riot", "league of legends", "fortnite", "cs2", "r5apex", "robloxplayer", "easyanticheat",
-            "rainbowsix", "eldenring", "cod", "overwatch", "pubg", "tslgame", "faceit", "escapefromtarkov", "destiny2")
+            "rainbowsix", "eldenring", "cod.exe", "cod2", "codmw", "overwatch", "pubg", "tslgame", "faceit", "escapefromtarkov", "destiny2")
 aim = None  # (window, process) that the next click or key is meant for
 
 
@@ -207,11 +206,12 @@ def step(s):
             pc.press_mouse()
         elif do == "drag":
             pc.move(s["x"], s["y"])
-            pc.send(pc.mouse(0x02))
+            down, up = pc.click_events("left")
+            pc.send(*down)
             time.sleep(0.08)
             pc.move(s["to_x"], s["to_y"])
             time.sleep(0.08)
-            pc.send(pc.mouse(0x04))
+            pc.send(*up)
         elif do == "scroll":
             pc.scroll(s["x"], s["y"], s.get("amount", -3))
         elif do == "type":
@@ -221,7 +221,7 @@ def step(s):
         elif do == "open":
             pc.looking = None
             if WEB.match(s["text"]):
-                os.startfile(s["text"])
+                pc.open_link(s["text"])
                 wait_for_new_front(before, 4)
                 return "opened " + s["text"]
             name = pc.open_app(s["text"])
@@ -364,7 +364,7 @@ def folder(name):
 
 
 def t3(*args, stdin=None):
-    r = subprocess.run(["cmd", "/c", T3, "thread", *args], input=stdin, capture_output=True, text=True,
+    r = subprocess.run([*pc.T3, "thread", *args], input=stdin, capture_output=True, text=True,
                        encoding="utf-8", errors="replace", creationflags=pc.NO_WINDOW, timeout=90)
     if r.returncode:
         raise ValueError((r.stderr or r.stdout).strip()[-400:])
@@ -415,7 +415,7 @@ def call(name, args):
 
 
 def main():
-    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    pc.start_process()
     sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8")
     for line in sys.stdin:

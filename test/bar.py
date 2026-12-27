@@ -1,9 +1,9 @@
 """Shows the orb and some drawings for a few seconds, saves screen.png, and checks that neither takes focus."""
-import ctypes, os, sys, time
+import os, sys, time
 os.environ["JARVIS_SHOW_IN_SCREENSHOTS"] = "1"
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-ctypes.windll.shcore.SetProcessDpiAwareness(2)
-import overlay, pc
+import overlay, pc, system
+system.start_process()
 overlay.start()
 time.sleep(1.5)
 overlay.show("listening", "Open Minecraft for me and then join my server")

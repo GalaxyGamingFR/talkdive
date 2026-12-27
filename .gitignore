@@ -5,6 +5,8 @@
 !/README.md
 !/CLAUDE.md
 !/JARVIS.md
+!/JARVIS.mac.md
+!/.github/
 !/requirements.txt
 !/settings.example.json
 !/*.py

@@ -1,8 +1,9 @@
 """watch and settle against the real screen (looks only)."""
-import ctypes, os, sys, time
+import os, sys, time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-ctypes.windll.shcore.SetProcessDpiAwareness(2)
-import overlay, pc, tools
+import overlay, pc, system
+import tools
+system.start_process()
 overlay.start()
 time.sleep(1.2)
 t = time.time(); pc.settle(); print(f"settle {time.time() - t:.2f} s")

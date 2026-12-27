@@ -9,17 +9,18 @@ After that no wake phrase is needed until it goes quiet: keep talking to correct
 During a voice call it never stays on, because the user is talking to friends and is muted in Discord while it
 listens. It takes one request, unmutes at once, and needs "hey Jarvis" again for the next.
 """
-import json, os, re, subprocess, sys, threading, time, winsound
+import json, os, re, subprocess, sys, threading, time
 import numpy as np
-import callcheck, overlay, pc, reel, settings, speech
+import callcheck, overlay, pc, reel, settings, speech, system
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIG = os.path.join(HERE, "model-parakeet")  # hears unclear speech far better than small models
-CLAUDE = settings.path("claude", "~/.local/bin/claude.exe")
+CLAUDE = settings.path("claude", system.CLAUDE)
 ACCOUNT = settings.path("claude_config_dir")  # another signed-in Claude Code account, or None for the usual one
 MODEL, EFFORT = "claude-sonnet-5-6", "low"
 MEMORY = 3600          # a session this recently used is continued, so "it" and "that" still make sense
 RATE = 16000
+sound = system.beep
 
 NAME = r"(?:jar[vbf]\w*|jerv\w*|javis|jarbis|jarfis|charvis|gervais|garvis|travis)\b"
 HEY = r"\b(?:hey|hay|hi|yo+|yeah|you|your|you're|you'll|okay|ok|hello|hate)\b[\s,.!?-]*(?:an?\s+)?"  # "yo" often comes out as "you" or "your"
@@ -61,13 +62,6 @@ def leaving(text):
     if not bits or not all(OFF.match(b) or END.match(b) or THANKS.match(b) for b in bits):
         return None
     return "off" if any(OFF.match(b) for b in bits) else "end"
-
-
-def sound(name):
-    try:
-        winsound.PlaySound(rf"C:\Windows\Media\{name}.wav", winsound.SND_FILENAME | winsound.SND_ASYNC)
-    except RuntimeError:
-        pass
 
 
 class Ears:
@@ -400,18 +394,18 @@ def converse(ears, brain, det, hops, wants_dictation, mute=lambda on: None, call
     brain.off = False
     mute(True)
     noise = min(det.levels)
-    sound("Windows Navigation Start")
+    sound()
     overlay.show("listening", "Listening...")
     background(brain.warm)
     background(pc.start_apps)
     background(ears.warm)
     background(speech.warm)
     brain.reel = reel.Reel(10, 6)
-    overlay.session = True
+    overlay.set_session(True)
     try:
         return listen(ears, brain, det, hops, wants_dictation, noise, mute, call)
     finally:
-        overlay.session = False
+        overlay.set_session(False)
         mute(False)
         call.stop()
         brain.reel.stop()
@@ -449,7 +443,7 @@ def listen(ears, brain, det, hops, wants_dictation, noise, mute, call):
                     return "hey"
                 if said == "jarvis":
                     mute(True)
-                    sound("Windows Navigation Start")
+                    sound()
                     overlay.show("listening", "Listening...")
                     rec, closing = Recording(ears, det.audio, noise), False
                     det.clear()
@@ -529,7 +523,6 @@ def run(words, brain, talking=False, given="", done=()):
 
 def background(fn, *args):
     def go():
-        import comtypes
-        comtypes.CoInitialize()
+        system.start_thread()
         fn(*args)
     threading.Thread(target=go, daemon=True).start()

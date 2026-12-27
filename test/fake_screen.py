@@ -12,7 +12,7 @@ FLASHES = json.loads(os.environ.get("FAKE_FLASHES", "[3.0, 7.5]"))
 AREA = (0, 0, 1920, 1080)
 
 
-def frame(*args, **kwargs):
+def frame(where=None):
     t = time.time() - BEGAN
     img = Image.new("RGB", AREA[2:], (30, 30, 40))
     d = ImageDraw.Draw(img)
@@ -23,11 +23,7 @@ def frame(*args, **kwargs):
     return img
 
 
-class Grab:
-    grab = staticmethod(frame)
-
-
-reel.ImageGrab = Grab
+pc.grab = frame
 shot = {"left": 0, "top": 0, "scale": 4 / 3, "size": [1920, 1080]}
 pc.state = lambda: {"shot": shot}
 pc.save = lambda **k: None

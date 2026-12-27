@@ -5,8 +5,8 @@ exact than sending real video to Gemini). Nothing is written to disk.
 """
 import collections, threading, time
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageGrab
-import pc
+from PIL import Image, ImageDraw, ImageFont
+import pc, system
 
 COLUMNS, TILE = 4, 480
 MOVED = 0.004  # share of the screen that has to differ to count as movement
@@ -31,7 +31,7 @@ class Reel:
         while self.on and time.time() - self.touched < 30:
             t = time.time()
             try:
-                img = ImageGrab.grab(self.area, all_screens=True) if self.area else pc.screen()[0]
+                img = pc.grab(self.area or pc.area())
                 img = img.reduce(max(1, img.width // TILE)).resize((TILE, round(TILE * img.height / img.width)))
                 self.frames.append((t, img, np.asarray(img.reduce(2).convert("L"), "i2")))
             except OSError:  # locked screen
@@ -68,7 +68,7 @@ def strip(frames, zero):
     w, h = frames[0][1].size
     columns = min(COLUMNS, len(frames))
     sheet = Image.new("RGB", (columns * w, -(-len(frames) // columns) * h))
-    d, font = ImageDraw.Draw(sheet), ImageFont.truetype("segoeuib.ttf", 20)
+    d, font = ImageDraw.Draw(sheet), ImageFont.truetype(system.BOLD, 20)
     for i, (t, img, _) in enumerate(frames):
         x, y = i % columns * w, i // columns * h
         sheet.paste(img.resize((w, h)), (x, y))

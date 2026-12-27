@@ -5,8 +5,8 @@ real screen). Any process can call show() and draw(): they write small files tha
 picks up. While the orb is up, Esc twice within a second ends the Jarvis session. The orb stays up for as long
 as the session lasts, so that nobody is muted without seeing it.
 """
-import ctypes, json, math, os, threading, time
-from ctypes import wintypes
+import json, math, os, subprocess, sys, threading, time
+import system
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATUS = os.path.join(HERE, "status.txt")
@@ -18,7 +18,7 @@ COLORS = {"listening": ((255, 120, 90), (255, 190, 120)), "working": ((217, 119,
 NAMED = {"orange": "#d97757", "red": "#e5484d", "green": "#30a46c", "blue": "#3e8ff0", "yellow": "#ffd43b",
          "white": "#ffffff", "black": "#1c1b1a", "purple": "#8e6fd8"}
 ORB, FRAMES, FPS = 84, 36, 24
-session = False             # a Jarvis session is on (set by Jarvis.py in this same process)
+session = False             # a Jarvis session is on, see set_session()
 ended = threading.Event()   # Esc was pressed twice
 
 
@@ -39,70 +39,7 @@ def draw(area, items, seconds):
 
 
 def point(x, y, label):
-    user32 = ctypes.windll.user32
-    draw([0, 0, user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)],
-         [{"kind": "ring", "x": x, "y": y}, {"kind": "label", "x": x, "y": y + 62, "text": label}], 6)
-
-
-class BITMAPINFOHEADER(ctypes.Structure):
-    _fields_ = [("size", wintypes.DWORD), ("w", wintypes.LONG), ("h", wintypes.LONG), ("planes", wintypes.WORD),
-                ("bits", wintypes.WORD), ("comp", wintypes.DWORD), ("image", wintypes.DWORD), ("xp", wintypes.LONG),
-                ("yp", wintypes.LONG), ("used", wintypes.DWORD), ("important", wintypes.DWORD)]
-
-
-class BLEND(ctypes.Structure):
-    _fields_ = [("op", ctypes.c_byte), ("flags", ctypes.c_byte), ("alpha", ctypes.c_ubyte), ("format", ctypes.c_byte)]
-
-
-class Layer:
-    """A borderless window with real transparency."""
-
-    def __init__(self):
-        self.u, self.g = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")
-        self.u.CreateWindowExW.restype = wintypes.HWND
-        self.u.GetDC.restype = self.g.CreateCompatibleDC.restype = wintypes.HDC
-        self.g.CreateDIBSection.restype = wintypes.HBITMAP
-        self.g.SelectObject.restype = wintypes.HGDIOBJ
-        # layered, click-through, no taskbar button, never activated, on top
-        self.hwnd = wintypes.HWND(self.u.CreateWindowExW(0x80000 | 0x20 | 0x80 | 0x08000000 | 8, "Static", None,
-                                                         0x80000000, 0, 0, 1, 1, None, None, None, None))
-        if not os.environ.get("JARVIS_SHOW_IN_SCREENSHOTS"):
-            self.u.SetWindowDisplayAffinity(self.hwnd, 0x11)
-        self.visible = False
-
-    def paint(self, img, x, y):
-        import numpy as np
-        a = np.asarray(img, "u2")
-        px = np.empty_like(a)
-        for to, frm in ((0, 2), (1, 1), (2, 0)):
-            px[..., to] = a[..., frm] * a[..., 3] // 255
-        px[..., 3] = a[..., 3]
-        data = px.astype("u1").tobytes()
-        h, w = a.shape[:2]
-        screen = wintypes.HDC(self.u.GetDC(None))
-        dc = wintypes.HDC(self.g.CreateCompatibleDC(screen))
-        bits, head = ctypes.c_void_p(), BITMAPINFOHEADER(40, w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
-        bmp = wintypes.HBITMAP(self.g.CreateDIBSection(dc, ctypes.byref(head), 0, ctypes.byref(bits), None, 0))
-        ctypes.memmove(bits, data, len(data))
-        old = wintypes.HGDIOBJ(self.g.SelectObject(dc, bmp))
-        self.u.UpdateLayeredWindow(self.hwnd, screen, ctypes.byref(wintypes.POINT(x, y)),
-                                   ctypes.byref(wintypes.SIZE(w, h)), dc, ctypes.byref(wintypes.POINT(0, 0)), 0,
-                                   ctypes.byref(BLEND(0, 0, 255, 1)), 2)
-        self.g.SelectObject(dc, old)
-        self.g.DeleteObject(bmp)
-        self.g.DeleteDC(dc)
-        self.u.ReleaseDC(None, screen)
-        if not self.visible:
-            self.u.SetWindowPos(self.hwnd, wintypes.HWND(-1), 0, 0, 0, 0, 0x53)  # show on top, not activated
-            self.visible = True
-
-    def move(self, x, y):
-        self.u.SetWindowPos(self.hwnd, wintypes.HWND(-1), x, y, 0, 0, 0x11)
-
-    def hide(self):
-        if self.visible:
-            self.u.ShowWindow(self.hwnd, 0)
-            self.visible = False
+    draw([0, 0, *system.main_size()], [{"kind": "ring", "x": x, "y": y}, {"kind": "label", "x": x, "y": y + 62, "text": label}], 6)
 
 
 def orb_frames(colors):
@@ -133,7 +70,7 @@ def orb_frames(colors):
 
 def font(size, bold=False):
     from PIL import ImageFont
-    return ImageFont.truetype("segoeuib.ttf" if bold else "segoeui.ttf", size)
+    return ImageFont.truetype(system.BOLD if bold else system.FONT, size)
 
 
 def shade(color):
@@ -204,18 +141,16 @@ def picture(area, items):
 
 def _run():
     from PIL import Image, ImageDraw, ImageFilter
-    ctypes.windll.shcore.SetProcessDpiAwareness(2)
-    user32 = ctypes.WinDLL("user32")
+    system.start_process()
     halo_img = Image.new("RGBA", (72, 72), (0, 0, 0, 0))
     ImageDraw.Draw(halo_img).ellipse((18, 18, 54, 54), outline=(217, 119, 87, 255), width=5)
     halo_img = Image.alpha_composite(halo_img.filter(ImageFilter.GaussianBlur(6)), halo_img)
-    orb, caption, halo, canvas = Layer(), Layer(), Layer(), Layer()
+    orb, caption, halo, canvas = (system.Layer() for _ in range(4))
     frames, seen, kind = {}, {}, "done"
     for path in (STATUS, DRAW):
         seen[path] = os.path.getmtime(path) if os.path.exists(path) else 0
     hide = until = esc = n = 0
     was_down = False
-    msg, spot = wintypes.MSG(), wintypes.POINT()
 
     def news(path):
         try:
@@ -232,9 +167,8 @@ def _run():
 
     while True:
         now = time.time()
-        while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
-            user32.DispatchMessageW(ctypes.byref(msg))
-        middle = user32.GetSystemMetrics(0) // 2
+        system.pump()
+        middle = system.main_size()[0] // 2
         status = news(STATUS)
         if status:
             head, _, text = status.partition("\n")
@@ -242,7 +176,7 @@ def _run():
                 kind, hide = head, now + STAYS[head] if text else 0
                 if text:
                     img = pill(text if len(text) < 240 else "... " + text[-235:])
-                    caption.paint(img, middle - img.width // 2, 8 + ORB - 6)
+                    caption.paint(img, middle - img.width // 2, system.TOP + ORB - 4)
         drawing = news(DRAW)
         if drawing:
             try:
@@ -262,20 +196,22 @@ def _run():
             if kind not in frames:
                 frames[kind] = orb_frames(COLORS[kind])
             n += 1
-            orb.paint(frames[kind][n % FRAMES], middle - ORB // 2, 6)
+            orb.paint(frames[kind][n % FRAMES], middle - ORB // 2, system.TOP)
             if kind == "working":
-                user32.GetCursorPos(ctypes.byref(spot))
+                x, y = system.cursor()
                 if halo.visible:
-                    halo.move(spot.x - 36, spot.y - 36)
+                    halo.move(x - 36, y - 36)
                 else:
-                    halo.paint(halo_img, spot.x - 36, spot.y - 36)
+                    halo.paint(halo_img, x - 36, y - 36)
             else:
                 halo.hide()
-            down = user32.GetAsyncKeyState(0x1B) & 0x8000
+            down = system.esc_down()
             if down and not was_down:
                 if now - esc < 1:
                     open(STOP, "w").close()
                     ended.set()
+                    if __name__ == "__main__":
+                        print("ended", flush=True)
                     show("done", "Stopped")
                 esc = now
             was_down = down
@@ -285,5 +221,41 @@ def _run():
         time.sleep(1 / FPS if live else 0.12)
 
 
+_child = None
+
+
 def start():
-    threading.Thread(target=_run, daemon=True).start()
+    """On a Mac only the main thread of a program may show windows, so there this runs as a program of its own."""
+    global _child
+    if sys.platform != "darwin":
+        threading.Thread(target=_run, daemon=True).start()
+        return
+    _child = subprocess.Popen([sys.executable, os.path.abspath(__file__)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def listen():
+        for line in _child.stdout:
+            if line.strip() == "ended":
+                ended.set()
+    threading.Thread(target=listen, daemon=True).start()
+
+
+def set_session(on):
+    """While a session is on, the orb stays up."""
+    global session
+    session = on
+    if _child and _child.poll() is None:
+        _child.stdin.write("on\n" if on else "off\n")
+        _child.stdin.flush()
+
+
+def _follow():
+    """In the separate program: what set_session() says. Ends together with Jarvis."""
+    global session
+    for line in sys.stdin:
+        session = line.strip() == "on"
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    threading.Thread(target=_follow, daemon=True).start()
+    _run()

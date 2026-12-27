@@ -1,38 +1,7 @@
-"""Local eyes: read the text on the screen with Windows' own OCR, many times a second and without asking Claude."""
-import asyncio, difflib, re
+"""Local eyes: read the text on the screen with the system's own OCR, many times a second and without asking Claude."""
+import difflib, re
 import numpy as np
-
-_engine = None
-
-
-def _ocr(img):
-    from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
-    from winrt.windows.media.ocr import OcrEngine
-    from winrt.windows.storage.streams import DataWriter
-    global _engine
-    _engine = _engine or OcrEngine.try_create_from_user_profile_languages()
-    if _engine is None:
-        raise ValueError("Windows has no text recognition installed for this language")
-    writer = DataWriter()
-    writer.write_bytes(img.convert("RGBA").tobytes("raw", "BGRA"))
-    bitmap = SoftwareBitmap.create_copy_from_buffer(writer.detach_buffer(), BitmapPixelFormat.BGRA8, img.width, img.height)
-
-    async def go():
-        return await _engine.recognize_async(bitmap)
-    return asyncio.run(go())
-
-
-def words(img):
-    """[[(word, left, top, right, bottom), ...] per line], in pixels of img."""
-    lines = []
-    for line in _ocr(img).lines:
-        row = []
-        for w in line.words:
-            r = w.bounding_rect
-            row.append((w.text, r.x, r.y, r.x + r.width, r.y + r.height))
-        lines.append(row)
-    return lines
-
+from system import words
 
 def plain(text):
     return re.sub(r"[^a-z0-9$%.@ ]+", "", text.lower()).strip()

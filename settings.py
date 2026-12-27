@@ -1,5 +1,5 @@
 """Your own settings, read from settings.json (not in the repo). settings.example.json shows every option."""
-import json, os
+import json, os, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 try:
@@ -22,7 +22,7 @@ def get(name, default=None):
 def prompt():
     """JARVIS.md, plus JARVIS.local.md if there is one: your name, projects, words that get misheard."""
     text = ""
-    for name in ("JARVIS.md", "JARVIS.local.md"):
+    for name in ("JARVIS.md", *(["JARVIS.mac.md"] if sys.platform == "darwin" else []), "JARVIS.local.md"):
         try:
             with open(os.path.join(HERE, name), encoding="utf-8") as f:
                 text += f.read().strip() + "\n\n"
