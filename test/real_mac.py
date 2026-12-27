@@ -97,9 +97,10 @@ def _():
     pc.send(*pc.key_events(["shift"])[0], *pc.key_events(["shift"])[1])
     pc.done()
     assert pc.idle_ms(pc.state()["ours"]) > 1200, pc.idle_ms(pc.state()["ours"])
-    pc.set_cursor(450, 300)  # stands in for the user: not reported with done()
+    q = on_mac.Quartz  # a movement at the level of the hardware stands in for the user
+    q.CGEventPost(q.kCGHIDEventTap, q.CGEventCreateMouseEvent(None, q.kCGEventMouseMoved, (450, 300), 0))
     time.sleep(0.2)
-    assert pc.idle_ms(pc.state()["ours"]) < 1200
+    assert pc.idle_ms(pc.state()["ours"]) < 1200, pc.idle_ms(pc.state()["ours"])
     time.sleep(1.3)
 
 
@@ -142,7 +143,7 @@ def _():
     pc.see()
     s = pc.state()["shot"]
     at = lambda px, py: ((px - s["left"]) / s["scale"], (py - s["top"]) / s["scale"])
-    (a, b), (c, d) = at(x - 60, y), at(x + 200, y)
+    (a, b), (c, d) = at(x - 15, y), at(x + 70, y)
     out, bad = tools.computer([{"do": "drag", "x": a, "y": b, "to_x": c, "to_y": d}])
     assert not bad, out[0]["text"]
     app = on_mac.AX.AXUIElementCreateApplication(pc.front()[1])
