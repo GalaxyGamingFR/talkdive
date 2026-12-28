@@ -65,7 +65,7 @@ and agent threads.
    words that get misheard. It is added to the prompt.
 6. Start it.
 
-   Windows: `venv\Scripts\pythonw.exe HeyClaude.py`. To dictate into T3 Code, also build and start the mute helper:
+   Windows: run `restart.ps1` in PowerShell. It also keeps the listener running and starts it when you log in. To dictate into T3 Code, also build and start the mute helper:
    ```
    C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:winexe DictationMute.cs
    DictationMute.exe

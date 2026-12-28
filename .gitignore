@@ -11,6 +11,7 @@
 !/settings.example.json
 !/*.py
 !/*.cs
+!/restart.ps1
 !/test/
 /test/*
 !/test/*.py

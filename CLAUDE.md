@@ -2,6 +2,9 @@
 
 - `HeyClaude.py` listens all the time. "Hey Claude" / "bye Claude" dictate into T3 Code. "Hey Jarvis" starts a live session.
   `HeyClaude.log` records what happened.
+- `restart.ps1`: the only way to restart the listener on Windows. It sets up the scheduled task `HeyClaude`, which starts the
+  listener and brings it back within a minute if it dies. `restart.ps1 -Off` turns it off. Never start `HeyClaude.py` from an
+  agent's shell. In the log, "started" with no "exited" after it means it was killed; errors are in `HeyClaude.err.log`.
 - `Jarvis.py`: the live session. Records requests, opens apps directly, and sends the rest to a warm
   `claude -p` process on the subscription. Never add `--bare` (it needs an API key).
 - `JARVIS.md`: Jarvis's system prompt. Edit this to change how it behaves. `JARVIS.local.md` is added to it.

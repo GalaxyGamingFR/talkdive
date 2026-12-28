@@ -5,7 +5,7 @@ Listens to the default mic and any other wired/built-in mic, and recognises spee
 only (Moonshine). No audio is saved or sent. "Hey Jarvis" requests go to Claude as text, with screenshots. HeyClaude.log records triggers, errors, sound levels and the two words of any near miss ("hey clown").
 DictationMute.exe holds F24 while T3 Code records, which is how this script knows the state.
 """
-import os, queue, re, sys, time
+import atexit, faulthandler, os, queue, re, sys, time
 import numpy as np
 import sherpa_onnx
 import Jarvis, overlay, speech, system
@@ -43,6 +43,15 @@ def log(text):
         os.remove(path)
     with open(path, "a", encoding="utf-8") as f:
         f.write(time.strftime("%Y-%m-%dT%H:%M:%S  ") + text + "\n")
+
+
+def leave_a_reason():
+    """Python errors and native crashes go to HeyClaude.err.log (pythonw has nowhere to print them).
+    "started" in the log with no "exited" after it means something killed this program."""
+    sys.stderr = open(os.path.join(HERE, "HeyClaude.err.log"), "a", encoding="utf-8", buffering=1)
+    faulthandler.enable(sys.stderr)
+    log(f"started, process {os.getpid()}")
+    atexit.register(log, "exited")
 
 
 class Detector:
@@ -283,6 +292,7 @@ def main():
     import sounddevice as sd
     if not system.only_one("HeyClaude"):
         return
+    leave_a_reason()
     system.permissions()
     asr, ears = Detector.load(), Jarvis.Ears(Detector.load)
     ears.warm()  # and it stays loaded: loading takes too long once "hey Claude" is being said
