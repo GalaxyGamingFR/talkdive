@@ -52,7 +52,7 @@ class PretendBrain:
     def drop(self):
         self.guessed = None
 
-    def ask(self, words, prompt=None):
+    def ask(self, words, prompt=None, after=False):
         events.append((clock(), "ask: " + (prompt or words)))
 
     def interrupt(self):

@@ -88,7 +88,7 @@ def play(lines, call_at, work, esc_at):
         def drop(self):
             self.guessed = None
 
-        def ask(self, words, prompt=None):
+        def ask(self, words, prompt=None, after=False):
             self.until = now + work
             events.append((round(now, 1), "ask: " + words))
 

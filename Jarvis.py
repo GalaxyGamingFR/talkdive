@@ -1,6 +1,6 @@
 """What happens after "hey Jarvis". HeyClaude.py does the listening and calls this.
 
-"Hey Jarvis, open Discord"     opened right here, no AI involved
+"Hey Jarvis, open Discord"     opened right here, no AI involved; so are "scroll down" and the like (orders.py)
 "Hey Jarvis, anything else"    done by a warm Claude session (rules: JARVIS.md, tools: tools.py)
 
 After that no wake phrase is needed until it goes quiet: keep talking to correct it or add to it, say
@@ -9,15 +9,16 @@ After that no wake phrase is needed until it goes quiet: keep talking to correct
 During a voice call it never stays on, because the user is talking to friends and is muted in Discord while it
 listens. It takes one request, unmutes at once, and needs "hey Jarvis" again for the next.
 """
-import json, os, re, subprocess, sys, threading, time
+import json, os, queue, re, subprocess, sys, threading, time, uuid
 import numpy as np
-import callcheck, overlay, pc, reel, settings, speech, system
+import callcheck, lines, orders, overlay, pc, reel, settings, speech, system, tools
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIG = os.path.join(HERE, "model-parakeet")  # hears unclear speech far better than small models
 CLAUDE = settings.path("claude", system.CLAUDE)
 ACCOUNT = settings.path("claude_config_dir")  # another signed-in Claude Code account, or None for the usual one
 MODEL, EFFORT = "claude-sonnet-5-6", "low"
+QUICK = "claude-haiku-5-5"  # answers in half the time, for requests that are simple(); it hands over what it can't do
 MEMORY = 3600          # a session this recently used is continued, so "it" and "that" still make sense
 RATE = 16000
 sound = system.beep
@@ -56,6 +57,25 @@ SCREENS = re.compile(r"\b(?:monitors?|screens|displays?|(?:other|second|left|rig
 NOISE = re.compile(r"^(?:you|the|uh+|um+|hmm+|mm+|oh|ah|so|and|okay|ok|i|a)?$", re.I)
 STOP = re.compile(r"^(?:stop|cancel|k[ea]ns[ea]l(?: k\w*)?|never ?mind|shut up|be quiet|quiet|wait stop)(?: it| that| now| please)?$", re.I)
 OPEN = re.compile(r"^(?:can you |could you |please )*(?:open|launch|start)(?: up)? (.+?)(?: for me| please| now)*$", re.I)
+
+
+# Not for the quick model: what needs thought or taste, or does something to other people, money or files.
+HARD = re.compile(r"\b(?:send\w*|messag\w*|e?-?mail\w*|text|texts|post\w*|repl(?:y|ies)|answer|respond|comment|share|publish|"
+                  r"delet\w*|remov\w*|eras\w*|clear|empty|uninstall|install|buy|pay\w*|order|purchase|book|cart|checkout|"
+                  r"password|account|settings?|sign|log ?in|log ?out|writ\w*|draft|rewrite|summar\w*|translat\w*|compar\w*|explain|"
+                  r"why|how|should|best|better|cheap\w*|recommend|every|each|all|solve|fill|calculat\w*|figure|watch\w*|"
+                  r"briefing|morning|thread|project|server|call|calendar|schedule|remind\w*|game|play\w*)\b", re.I)
+
+
+ASKED = re.compile(r"\?|\b(?:yes|confirm)\b", re.I)  # "Say yes and I'll send it" is a question too
+YES = re.compile(r"^\W*(?:(?:hey )?jarvis\W+)?(?:yes|yeah|yep|yup|sure|ok(?:ay)?|do it|go ahead|go for it|please do|confirm(?:ed)?|correct|"
+                 r"(?:send|delete|post|buy|submit|remove) (?:it|that|them))\b(?!.*\b(?:no|not|don'?t|wait|but|instead|actually)\b)", re.I)
+
+
+def simple(words):
+    """Whether the quick model can be trusted with this. When in doubt it is no: a wrong click costs more than half a second."""
+    return (len(words.split()) <= 14 and len(re.findall(r"\b(?:and|then|after|until|if|when|or|but)\b", words, re.I)) <= 1
+            and not any(p.search(words) for p in (HARD, LONG, SCREENS)))
 
 
 def leaving(text):
@@ -185,7 +205,7 @@ class Recording:
             return words
         # People pause and restart in the middle of sentences, so leave room for that. Opening an app is safe at once.
         whole = self.text.rstrip().endswith((".", "?", "!"))
-        enough = (3.0 if LONG.search(words) else 2.0 if OPEN_ENDED.search(words) or not whole
+        enough = (0.6 if orders.match(words) else 3.0 if LONG.search(words) else 2.0 if OPEN_ENDED.search(words) or not whole
                   else 0.6 if OPEN.match(words) else 1.0)
         return words if self.quiet > enough - 0.01 else None
 
@@ -194,7 +214,7 @@ class Recording:
         if self.text is None or self.given or self.leave or not self.text.rstrip().endswith((".", "?", "!")):
             return None
         words = request(self.text)
-        if len(words.split()) < 2 or any(p.search(words) for p in (NOISE, STOP, OPEN, LONG, OPEN_ENDED)):
+        if len(words.split()) < 2 or any(p.search(words) for p in (NOISE, STOP, OPEN, LONG, OPEN_ENDED)) or orders.match(words):
             return None
         return words
 
@@ -245,10 +265,26 @@ def same(a, b):
 TOOLS = os.path.join(HERE, "tools.py")
 
 
+class Turn:
+    """One request, from sending it until everything it asked for was done. That can take several answers from Claude."""
+
+    def __init__(self, words):
+        self.words, self.id = words, None         # id of the message that Claude is answering for it
+        self.items, self.cutter = queue.Queue(), lines.Cutter()
+        self.go, self.over = threading.Event(), threading.Event()   # it may be carried out; nothing of it runs any more
+        self.dead = self.closed = False           # taken back or overtaken; Claude has nothing left to do for it
+        self.ended = self.in_tool = self.acting = False
+        self.said, self.done = [], []
+        self.answers = self.fails = 0
+        self.asked, self.first = time.time(), None
+        self.yes = False                          # the user has just agreed to what Jarvis asked about
+
+
 class Brain:
     """A Claude session kept running between requests, so that nothing has to start up.
 
-    A message sent while it works steers it: Claude Code hands it over between two steps.
+    Claude writes its steps as lines (lines.py). read() takes them apart as they arrive and work() carries them out
+    meanwhile, on a thread of its own. What was sent and what comes back is matched by the id of the message.
     """
 
     def __init__(self, log):
@@ -257,13 +293,18 @@ class Brain:
         self.off = False       # Claude understood that the session should end
         self.used = self.asked = 0.0
         self.guessed = None    # a request sent before it was certain that the user had finished, see guess()
-        self.held = None       # Claude's answer to it, if that came first
         self.dropped = False   # a guess was taken back, which Claude has to be told
-        self.ignore = 0.0      # until then, what Claude sends belongs to a guess that was taken back
         self.quiet_since = 0.0 # when the user stopped talking, for the log
-        self.turn = threading.RLock()
+        self.turn, self.later = None, None   # the request being worked on; the rest of its sentence
+        self.model, self.ids = None, set()
+        self.question = 0.0    # when it last asked the user something, 0 if it said something else since
         self.reel, self.live = None, False
-        self.lock = threading.Lock()
+        self.lock, self.state, self.hands = threading.Lock(), threading.RLock(), threading.Lock()
+
+    @property
+    def held(self):
+        """Claude has answered a guess, and the answer waits for confirm()."""
+        return self.guessed is not None and self.turn is not None and self.turn.ended
 
     def warm(self):
         """Start the session if needed. Called as soon as "hey Jarvis" is heard."""
@@ -276,72 +317,131 @@ class Brain:
             python = sys.executable.replace("pythonw.exe", "python.exe")
             mcp = {"mcpServers": {"pc": {"command": python, "args": [TOOLS]}}}
             args = [CLAUDE, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+                    "--include-partial-messages", "--replay-user-messages",
                     "--model", MODEL, "--effort", EFFORT, "--setting-sources", "", "--strict-mcp-config",
                     "--mcp-config", json.dumps(mcp), "--tools", "WebSearch", "--allowedTools", "mcp__pc,WebSearch",
                     "--permission-mode", "dontAsk", "--disable-slash-commands",
                     "--system-prompt", settings.prompt()]
             if self.id and time.time() - self.used < MEMORY:
                 args += ["--resume", self.id]
-            self.busy = False
+            self.busy, self.turn, self.later = False, None, None
+            pc.save(guess=None, acting=None)
             self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                          text=True, encoding="utf-8", errors="replace", bufsize=1, cwd=HERE, env=env,
                                          creationflags=pc.NO_WINDOW)
+            self.model = MODEL
+            self.use(QUICK)  # the first switch takes 0.7 s, so have it done before the request is there
             background(self.read, self.proc)
 
     def write(self, message):
         self.proc.stdin.write(json.dumps(message) + "\n")
         self.proc.stdin.flush()
 
+    def control(self, **request):
+        self.write({"type": "control_request", "request_id": str(uuid.uuid4()), "request": request})
+
+    def use(self, model):
+        if model != self.model:
+            self.model = model
+            self.control(subtype="set_model", model=model)
+
+    def send(self, turn, content):
+        turn.id, turn.ended, turn.cutter = str(uuid.uuid4()), False, lines.Cutter()
+        turn.answers += 1
+        self.ids.add(turn.id)
+        self.write({"type": "user", "uuid": turn.id, "message": {"role": "user", "content": content}})
+
+    # ---- requests
+
     def guess(self, words):
         """Send a request that is probably finished. Nothing is said or done on the PC until confirm()."""
-        with self.turn:
-            self.guessed, self.held = words, None
-        self.ask(words, hold="wait")
+        with self.state:
+            self.guessed = words
+        self.ask(words, hold=True)
 
     def confirm(self):
         """The user really was finished."""
-        with self.turn:
-            held, self.guessed, self.held = self.held, None, None
+        with self.state:
+            self.guessed = None
             pc.save(guess=None)
-        if held:
-            background(self.finish, held)
+            if self.turn:
+                self.turn.go.set()
 
     def drop(self):
         """The user went on talking: take the guess back."""
-        with self.turn:
+        with self.state:
             if self.guessed is None:
                 return
-            answered, self.guessed, self.held = self.held, None, None
+            self.guessed, turn = None, self.turn
             self.busy = self.live = False
             self.dropped = True
             pc.save(guess="no")  # tools.py refuses what it was holding back
-            if not answered and self.proc and self.proc.poll() is None:
-                self.ignore = time.time() + 3
-                self.write({"type": "control_request", "request_id": f"drop{time.time()}", "request": {"subtype": "interrupt"}})
+        if turn:
+            self.kill(turn)
+            if not turn.ended and self.proc and self.proc.poll() is None:
+                self.control(subtype="interrupt")
 
-    def ask(self, words, prompt=None, hold=None):
+    def kill(self, turn):
+        """Nothing more of this request may happen. Returns within moments, when its hands are off the mouse."""
+        with self.state:
+            turn.dead = True
+            pc.halt.set()
+        turn.go.set()
+        turn.items.put(("end", None))
+        turn.over.wait(1.5)
+        pc.halt.clear()
+        pc.save(acting=None)
+
+    def overtake(self):
+        """The user says something else while it works. Returns what Claude has to know about that."""
+        turn = self.turn
+        if not turn or turn.dead:
+            return ""
+        self.kill(turn)
+        if not turn.ended and not turn.in_tool:  # in a tool, Claude Code hands the message over when the tool is done
+            self.control(subtype="interrupt")
+        return ("[The user says this while you were working. Steps after these did not happen: "
+                + ("; ".join(turn.done[-8:]) or "none was done yet") + "]\n")
+
+    def ask(self, words, prompt=None, hold=False, after=False):
+        """after: this is the rest of the sentence that is being worked on, so let what is under way finish first."""
         self.warm()
         prompt = prompt or words
+        with self.state:
+            if after and self.busy and self.turn and not self.turn.dead and not self.turn.closed:
+                self.later = (words, prompt)
+                return
+        note = self.overtake() if self.busy else ""
         if self.dropped:
             self.dropped = False
-            prompt = "[The user had not finished. Forget the message before this one.] " + prompt
-        pc.save(guess=hold)
+            note += "[The user had not finished. Forget the message before this one.] "
+        if orders.did:
+            note += f"[Already done for the user, without you: {', '.join(orders.did[-5:])}.]\n"
+            orders.did.clear()
+        prompt = note + prompt
+        pc.save(guess="wait" if hold else None, acting=None)
         content = [{"type": "text", "text": prompt}]
-        # Send the screen along, which saves Claude a round trip to look at it. Not while it works (it is looking
-        # already), nor for prompts to other agents (they don't need it).
-        if not self.busy and not LONG.search(words):
+        # Send the screen along, which saves Claude a round trip to look at it. Not for prompts to other agents.
+        if not LONG.search(words):
             try:
-                target = pc.front()
+                pc.looking = None
+                tools.aim = pc.front()  # what Claude sees now is what its steps are meant for
                 img, title = pc.capture()
-                pc.save(aim=target)
                 content = self.just_now() + (self.others() if SCREENS.search(words) else []) + [
                            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": pc.jpeg(img)}},
                            {"type": "text", "text": f"[Screen now, {img.width}x{img.height}, front window: {title}]\n{prompt}"}]
             except OSError as e:  # locked screen
                 self.log(f"no screenshot: {e}")
-        self.off = False
-        self.busy, self.used, self.asked = True, time.time(), time.time()
-        self.write({"type": "user", "message": {"role": "user", "content": content}})
+        turn = Turn(words)
+        turn.yes = time.time() - self.question < 120 and bool(YES.match(words))
+        with self.state:
+            self.off, self.later, self.turn = False, None, turn
+            self.busy, self.used, self.asked = True, time.time(), turn.asked
+            if not hold:
+                turn.go.set()
+        self.use(QUICK if simple(words) else MODEL)
+        self.send(turn, content)
+        background(self.work, turn)
 
     def others(self):
         """Pictures of the monitors that are not in use, for when the user talks about them."""
@@ -349,8 +449,8 @@ class Brain:
         for n, m in enumerate(mons, 1):
             if m != here:
                 img = pc.shrink(pc.grab(m))[0]
-                out += [{"type": "text", "text": f"[Monitor {n} of {len(mons)}, counted from the left. To click there, use the step "
-                                                 f"monitor {n} first.]"},
+                out += [{"type": "text", "text": f"[Monitor {n} of {len(mons)}, counted from the left. To click there, write "
+                                                 f"> monitor {n} and > look first.]"},
                         {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": pc.jpeg(img)}}]
         return out
 
@@ -367,11 +467,19 @@ class Brain:
         self.drop()
         open(pc.STOP, "w").close()  # stops the hands and the voice at once
         overlay.show("done", "Stopped")
-        if self.busy and self.proc.poll() is None:
-            self.write({"type": "control_request", "request_id": f"stop{time.time()}", "request": {"subtype": "interrupt"}})
+        with self.state:
+            turn, was, self.busy, self.live, self.later = self.turn, self.busy, False, False, None
+            self.question = 0.0
+        if was and turn and not turn.dead:
+            self.kill(turn)
+            if not turn.ended and self.proc.poll() is None:
+                self.control(subtype="interrupt")
+
+    # ---- what Claude writes
 
     def read(self, proc):
-        text = ""  # what it said last, spoken only once it is clear that more follows
+        """Hands over what arrives to the request it belongs to. Never does anything slow itself."""
+        current = None  # the message that is being answered
         for line in proc.stdout:
             try:
                 m = json.loads(line)
@@ -379,50 +487,137 @@ class Brain:
                 continue
             kind = m.get("type")
             self.id = m.get("session_id") or self.id
-            if kind in ("assistant", "result") and time.time() < self.ignore:
-                if kind == "result":  # the end of a guess that was taken back
-                    self.ignore = 0.0
+            if kind == "user" and m.get("uuid") in self.ids:
+                current = m["uuid"]
                 continue
-            if kind == "assistant":
-                self.busy = True
+            turn = self.turn
+            if turn is None or turn.dead or current != turn.id or m.get("parent_tool_use_id"):
+                continue
+            if kind == "stream_event":
+                event = m["event"]
+                found = []
+                if event["type"] == "content_block_delta" and event["delta"]["type"] == "text_delta":
+                    found = turn.cutter.feed(event["delta"]["text"])
+                elif event["type"] == "content_block_stop":
+                    found = turn.cutter.flush()
+                for text in found:
+                    if text.lstrip().startswith(">") and not turn.acting:
+                        turn.acting = True
+                        pc.save(acting=True)  # a tool called after these steps has to wait for them
+                    turn.items.put(("line", text))
+            elif kind == "assistant":
                 for part in m["message"]["content"]:
                     if part["type"] == "tool_use":
-                        self.live = self.live or part["name"].endswith("watch_live")
-                        self.talk(text)
-                        text = ""
-                    if part["type"] == "text" and part["text"].strip(" .") and "[off]" not in part["text"].lower():
-                        if self.guessed is None:
-                            overlay.show("working", part["text"])
-                        text = part["text"]
+                        turn.in_tool = True
+                        turn.items.put(("tool", part["name"]))
+            elif kind == "user":
+                turn.in_tool = False
             elif kind == "result":
-                text = ""
-                with self.turn:
-                    if self.guessed is not None:  # keep it until it is certain that the user had finished
-                        self.held = m
-                        continue
-                self.finish(m)
+                turn.ended = True
+                turn.items.put(("end", m))
         if self.proc is proc:
-            if self.busy:
+            turn, was, self.busy = self.turn, self.busy, False
+            if turn and not turn.dead:
+                self.kill(turn)
+            if was:
                 self.log("hey Jarvis failed: the Claude session ended")
                 self.say("Sorry, Claude stopped working.")
-            self.busy = False
 
-    def finish(self, m):
+    def work(self, turn):
+        """Carries out one request while Claude writes it."""
+        result = None
+        try:
+            with self.hands:  # the request before this one has let go of the mouse
+                result = self.carry_out(turn)
+        except Exception as e:
+            self.log(f"hey Jarvis failed: {type(e).__name__} {e}")
+            result = {"is_error": True, "result": str(e)}
+        finally:
+            turn.over.set()
+        if result and not turn.dead:
+            self.finish(turn, result)
+
+    def carry_out(self, turn):
+        """Returns Claude's last message when all is done, None if the request was taken back or stopped."""
+        steps, skip, look = tools.Work(), False, None
+        while True:
+            kind, what = turn.items.get()
+            turn.go.wait()
+            if turn.dead or os.path.exists(pc.STOP):
+                return None
+            if kind == "line" and not skip:
+                try:
+                    step = lines.parse(what)
+                except lines.Bad as e:
+                    steps.fail(what.strip(), e)
+                    skip = True
+                    continue
+                if step is None:
+                    turn.said.append(what.strip())
+                    if "[off]" not in what.lower() and what.strip(" ."):
+                        overlay.show("working", what)
+                elif step["do"] in ("look", "think"):
+                    look, skip = step["do"], True  # what follows was written without having seen it
+                else:
+                    turn.first = turn.first or time.time()
+                    skip = not steps.do(step, turn.yes)
+                    if step["do"] in ("watch", "wait_change", "windows", "monitor"):
+                        look = "look"  # these are only done to see something
+                    if not skip:
+                        turn.done.append(steps.done[-1])
+            elif kind == "tool":
+                turn.acting = False
+                pc.save(acting=None)
+                self.live = self.live or what.endswith("watch_live")
+                self.talk(" ".join(turn.said))
+                turn.said = []
+            elif kind == "end":
+                turn.acting = False
+                pc.save(acting=None)
+                with self.state:
+                    later, self.later = self.later, None
+                    if what.get("is_error") or not (later or look or steps.error):
+                        turn.closed = True
+                        return what
+                if turn.answers >= 40:
+                    return {"is_error": True, "result": "too many steps"}
+                turn.fails += steps.error
+                if look == "think" or turn.fails > 1 or turn.answers > 3 or later and not simple(later[0]):
+                    self.use(MODEL)
+                try:
+                    content = [as_sent(c) for c in steps.report()]
+                except OSError as e:  # locked screen
+                    content = [{"type": "text", "text": f"no screenshot: {e}"}]
+                if turn.dead:
+                    return None
+                note = "[Take this over: look at it afresh and do what the user asked.]" if look == "think" else "[Your steps are done.]"
+                if steps.error:
+                    note = "[Not all of your steps were done.]"
+                self.send(turn, [*content, {"type": "text", "text": note + (f"\n{later[1]}" if later else "")}])
+                turn.said, steps, skip, look = [], tools.Work(), False, None
+
+    def finish(self, turn, m):
         """Claude is done with a request: say its answer."""
-        if "[off]" in str(m.get("result")).lower():
-            self.off, m["result"] = True, ""
-        self.busy, self.used, self.live = False, time.time(), False
-        self.log(f"hey Jarvis: finished in {time.time() - self.asked:.1f} s, {time.time() - self.quiet_since:.1f} s after the "
-                 f"last word ({m.get('subtype')}, {m.get('num_turns')} turns)")
+        text, failed = " ".join(turn.said), m.get("is_error")
+        now = time.time()
+        with self.state:
+            if self.turn is not turn:
+                return
+            if "[off]" in text.lower():
+                self.off, text = True, ""
+            self.question = now if ASKED.search(text) else 0.0
+            self.busy, self.used, self.live = False, now, False
+        self.log(f"hey Jarvis: finished in {now - turn.asked:.1f} s, {now - self.quiet_since:.1f} s after the last word"
+                 + (f", first step {turn.first - self.quiet_since:.1f} s after it" if turn.first else "")
+                 + f" ({len(turn.done)} steps, {turn.answers} answers, {self.model.split('-')[1]})")
+        if failed:
+            self.log("hey Jarvis failed: " + str(m.get("result"))[:300])
         if not os.path.exists(pc.STOP):
-            failed = m.get("is_error")
-            if failed:
-                self.log("hey Jarvis failed: " + str(m.get("result"))[:300])
-            self.say("Sorry, that didn't work." if failed else m.get("result") or "")
+            self.say("Sorry, that didn't work." if failed else text)
 
     def talk(self, text):
         """Speak in the middle of the work, only while it watches live. Watching goes on meanwhile."""
-        if self.live and self.guessed is None and text.strip(" .") and not self.speaking and not os.path.exists(pc.STOP):
+        if self.live and text.strip(" .") and not self.speaking and not os.path.exists(pc.STOP):
             self.speaking = True
             background(self.say, text)
 
@@ -443,6 +638,13 @@ class Brain:
         if self.proc and not self.busy and time.time() - self.used > 600:
             self.proc.stdin.close()
             self.proc = None
+
+
+def as_sent(part):
+    """A picture as tools.py makes them, the way a message takes them."""
+    if part["type"] != "image":
+        return part
+    return {"type": "image", "source": {"type": "base64", "media_type": part["mimeType"], "data": part["data"]}}
 
 
 def loudness(block):
@@ -599,13 +801,18 @@ def run(words, brain, talking=False, given="", done=()):
             if opened:
                 overlay.show("working" if talking else "done", "Opening " + opened)
                 brain.log("hey Jarvis: opened " + opened)
+                orders.did.append("opened " + opened)
                 return "opened " + opened
+        order = orders.match(words) if not brain.busy and not given else None
+        if order and orders.do(order, brain.log):
+            overlay.show("working" if talking else "done", order.shown)
+            return order.shown
         if talking:
             brain.ask(words, f"[Still talking. Do this first part now, in silence:] {words}")
         elif given:
             note = f" Already done for you: {', '.join(done)}." if done else ""
             brain.ask(words, f"[Finished talking. The whole request:] {words}\n[You already got: \"{given}\".{note} "
-                             "Do what is left.]")
+                             "Do what is left.]", after=True)
         else:
             brain.ask(words)
     except Exception as e:

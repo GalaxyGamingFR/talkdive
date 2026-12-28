@@ -5,11 +5,14 @@
 - `restart.ps1`: the only way to restart the listener on Windows. It sets up the scheduled task `HeyClaude`, which starts the
   listener and brings it back within a minute if it dies. `restart.ps1 -Off` turns it off. Never start `HeyClaude.py` from an
   agent's shell. In the log, "started" with no "exited" after it means it was killed; errors are in `HeyClaude.err.log`.
-- `Jarvis.py`: the live session. Records requests, opens apps directly, and sends the rest to a warm
+- `Jarvis.py`: the live session. Records requests, does the simple ones itself, and sends the rest to a warm
   `claude -p` process on the subscription. Never add `--bare` (it needs an API key).
+- `lines.py`: how Claude writes its steps (`> click 640 300`). `Brain.read` cuts them out of the answer while it arrives and
+  `Brain.work` carries them out meanwhile.
+- `orders.py`: requests that need no Claude ("scroll down", "next tab", "click Settings"). Only what does no harm if misheard.
 - `JARVIS.md`: Jarvis's system prompt. Edit this to change how it behaves. `JARVIS.local.md` is added to it.
-- `tools.py`: the only things Jarvis can do on the PC (MCP server). It has no shell and no file access on purpose:
-  speech gets misheard.
+- `tools.py`: the only things Jarvis can do on the PC: the steps (class `Work`, run inside `Jarvis.py`) and an MCP server for
+  the rest. It has no shell and no file access on purpose: speech gets misheard.
 - `pc.py`: screenshot, mouse, keyboard, windows, apps, voice. Waits while the user is using the mouse.
 - `speech.py`: Jarvis's voice, from ElevenLabs. When that fails (offline, used up) Kokoro on this PC speaks and the log says
   why; after that the Windows voice. `speech.py george "text"` plays one, `speech.py local:george "text"` a Kokoro one.
@@ -28,7 +31,18 @@
 
 Claude's first word takes about as long with a screenshot as without one, so extra round trips and waiting are the cost.
 The screen goes along with each request, speech is recognised in the first short pause, `pc.settle` returns as soon as
-the screen is still, and `watch` sends several frames over time. Smaller models are a little faster but guess positions.
+the screen is still, and `watch` sends several frames over time.
+
+Steps are lines and not tool calls since 2026-12-27. A tool call runs only when all of it was written, and needs a second
+answer after it. Same task, warm session, Sonnet 5.6: first step 1.27 s as a tool call, 0.87 s as a line; finished 2.12 s and
+0.95 s. Python is not what costs time: 0.07 s for a screenshot, so a rewrite in another language would gain next to nothing.
+
+`simple` sends easy requests to Haiku 5.5 (`QUICK`), which starts in about half the time. It hit 36 of 36 small buttons on drawn
+screens. It hands over with `> think`, and `carry_out` switches to Sonnet after two failures or three looks. The first
+`set_model` of a session takes 0.7 s, so `warm` does it.
+
+Every message has an id, and Claude Code repeats it (`--replay-user-messages`) when it starts on that message. Only what comes
+after that belongs to it. A correction kills the `Turn`, interrupts Claude and sends the new words with a new screenshot.
 
 A simple answer took about 2.6 s from the last word (2026-12-26): 1.0 s of waiting to be sure the user was finished, 0.14 s
 screenshot, 0.75 to 1.1 s Claude, 0.2 s ElevenLabs, 0.2 s opening the speakers, 0.2 s in their buffer. So `Brain.guess` sends a
@@ -55,6 +69,9 @@ the log and add what it heard to `NAME` in `Jarvis.py`.
 
 ## Safety
 
+- `ASK` in `tools.py`: before each click the words under the mouse are read, and Send, Delete, Buy and the like are refused
+  unless the user has just said yes to a question (`Turn.yes`). Claude is told to ask as well, but forgot it once in testing.
+  Enter in a chat is not covered.
 - Input is locked to the window it was aimed at. T3 Code, terminals and the Run box are blocked for typing.
 - `NO_INPUT` in `tools.py`: games with anti-cheat, where Jarvis never presses anything. Never remove one: it risks a ban.
 - A session holds F24, so it must always be easy to end. `leaving` in `Jarvis.py`: "turn off", "stop listening", "bye
@@ -67,5 +84,6 @@ the log and add what it heard to `NAME` in `Jarvis.py`.
 GitHub Actions runs `test\real_mac.py` on real Macs; push a branch to test Mac changes. It moves the mouse and types.
 On Windows, run with `venv\Scripts\python.exe`. Without AI: `test\aim.py` (input safety), `test\wake.py` (misheard name, lost and new mics), `test\off.py` (ending a session; `off.py words`
 checks only the phrases), `test\talk.py` (acts while talking), `test\see.py` (finds words, notices change), `test\short.py`,
-`test\session.py`, `test\monitors.py`, `test\bar.py`, `test\video.py` (add `claude` for a real session). `test\check.py` needs
-spoken clips (`.wav`) in `test`. `test\live.py "request"` sends a real request, typed. `test\early.py`: real Claude, nothing said or done before `confirm`. `test\voice.py` uses ElevenLabs.
+`test\session.py`, `test\monitors.py`, `test\bar.py`, `test\steps.py` (steps while Claude writes, stop, corrections), `test\ask.py` (recognises Send and Delete), `test\video.py` (add `claude` for a real session). `test\check.py` needs
+spoken clips (`.wav`) in `test`. `test\live.py "request"` sends a real request, typed. `test\quality.py`: real Claude on drawn screens, is it right and how fast; run it after changing `JARVIS.md` or a model. `test\real_windows.py` takes the mouse, so it runs on GitHub.
+`test\early.py`: real Claude, nothing said or done before `confirm`. `test\voice.py` uses ElevenLabs.

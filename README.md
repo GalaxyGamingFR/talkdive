@@ -13,8 +13,10 @@ work, and "turn off" or Esc twice ends the session. "Hey Claude" and "bye Claude
 | --- | --- |
 | `HeyClaude.py` | Always listening for the wake phrases, on your computer only |
 | `Jarvis.py` | The live session: hears requests and passes them to a warm `claude -p` |
+| `orders.py` | Simple requests that need no AI: "scroll down", "next tab", "volume up", "click Settings" |
+| `lines.py` | The steps Claude writes. Each one is carried out while Claude is still writing the next |
 | `JARVIS.md` | Jarvis's system prompt |
-| `tools.py` | The MCP server with the PC tools Jarvis can use. No shell or file access, because speech gets misheard |
+| `tools.py` | What Jarvis can do on the PC. No shell or file access, because speech gets misheard |
 | `on_windows.py`, `on_mac.py` | The parts that differ per system; `system.py` picks one |
 | `pc.py`, `eyes.py`, `reel.py` | Mouse, keyboard and windows; reading words on the screen; live video as filmstrips |
 | `speech.py`, `overlay.py` | The voice; the orb, captions and drawings |
@@ -83,8 +85,10 @@ muting, and dictation into T3 Code. Reports are welcome.
 
 ## Good to know
 
-- Jarvis sees your screen and controls your mouse and keyboard. It is told to ask before it messages people, deletes or
-  pays, but that is an instruction to the model, not a hard lock. Esc twice stops it.
+- Jarvis sees your screen and controls your mouse and keyboard. Before a click it reads the button, and refuses Send, Delete,
+  Buy and the like until you have said yes. That does not cover everything, such as pressing Enter in a chat: there it is
+  only told to ask. Esc twice stops it.
+- Easy requests go to Claude Haiku and harder ones to Claude Sonnet, both on your Claude plan.
 - It never sends input to the games with anti-cheat listed in `tools.py`. Check that yours is there.
 - The tests are described in `CLAUDE.md`.
 

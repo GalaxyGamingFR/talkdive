@@ -1,4 +1,8 @@
-"""The only things the Jarvis session can do, served to it over MCP (newline-delimited JSON-RPC on stdio)."""
+"""The only things the Jarvis session can do.
+
+Jarvis.py runs the steps on the PC (class Work) as Claude writes them, see lines.py. The rest is served to Claude over
+MCP (newline-delimited JSON-RPC on stdio).
+"""
 import json, os, re, sqlite3, subprocess, sys, time
 import math
 import eyes, overlay, pc, reel, settings
@@ -13,29 +17,9 @@ AGENTS = {  # provider, model
 WEB = re.compile(r"^https?://", re.I)
 
 TOOLS = [
-    {"name": "computer",
-     "description": "Run steps on the PC in order, then get a screenshot. Chain every step you are sure of in one "
-                    "call. x and y are pixels in the latest screenshot. Steps: see (just look), click/double_click/"
-                    "right_click x y, drag x y to_x to_y, scroll x y amount (positive is up), type text, key text "
-                    "('enter', 'ctrl+l', 'win'), open text (app name or https:// address), focus text (part of a window "
-                    "title), windows (list titles), wait amount (seconds, max 15), wait_still amount (until the "
-                    "screen stops changing, at most that many seconds: for loading), watch amount (seconds, max 10: "
-                    "see what happens over that time as a filmstrip), click_text text amount "
-                    "(find words on the screen with fast local eyes, waiting up to amount seconds, default 5, for them "
-                    "to appear, and click them; add x y to pick the match nearest there), wait_text text amount (until "
-                    "the words appear), wait_change amount [x y to_x to_y] (until something in that area moves, then "
-                    "returns a filmstrip from the moment it did; max 60), monitor amount (look at monitor 1, 2, ... counted from the "
-                    "left; all later steps and screenshots are about that one until you open or focus something). The screen is "
-                    "already given time to react after your last step.",
-     "inputSchema": {"type": "object", "required": ["steps"], "properties": {"steps": {
-         "type": "array", "items": {"type": "object", "required": ["do"], "properties": {
-             "do": {"enum": ["see", "click", "double_click", "right_click", "drag", "scroll", "type", "key", "open",
-                             "focus", "windows", "wait", "wait_still", "watch", "click_text",
-                             "wait_text", "wait_change", "monitor"]},
-             "x": {"type": "number"}, "y": {"type": "number"}, "to_x": {"type": "number"},
-             "to_y": {"type": "number"}, "text": {"type": "string"}, "amount": {"type": "number"}}}}}}},
     {"name": "watch_live",
-     "description": "Live video of the screen. Returns a filmstrip of everything since your last call, with no gaps: "
+     "description": "Live video of the screen, only for when the user asks you to watch or follow something. To see "
+                    "the screen once, write > look instead. Returns a filmstrip of everything since your last call, with no gaps: "
                     "what happened while you were thinking or talking is in it too. Waits while nothing moves. Call it "
                     "again and again to keep watching. Times count from when you started.",
      "inputSchema": {"type": "object", "properties": {"seconds": {
@@ -104,6 +88,37 @@ def check_typing(keys=""):
                          "prompt_agent or message_thread.")
 
 
+# Buttons that reach other people, cost money or can't be undone. Claude is told to ask first; this makes sure of it.
+ASK = re.compile(r"\b(?:send|post|publish|tweet|submit|delete|erase|remove|empty|discard|uninstall|buy|pay|purchase|checkout|check out|"
+                 r"(?:place|order)(?: \w+)? (?:order|now)|subscribe|unsubscribe|transfer|donate|deploy|merge)\b", re.I)
+
+
+def under(x, y):
+    """The words of the button at this place on the screen, or nothing."""
+    on = next((m for m in pc.monitors() if m[0] <= x < m[2] and m[1] <= y < m[3]), None)
+    if not on:
+        return ""
+    left, top, right, bottom = on
+    box = (max(left, x - 220), max(top, y - 45), min(right, x + 220), min(bottom, y + 45))
+    for row in eyes.words(pc.grab(box)):
+        if len(row) <= 4 and row[0][1] - 25 <= x - box[0] <= row[-1][3] + 25 and row[0][2] - 14 <= y - box[1] <= row[0][4] + 14:
+            return " ".join(w[0] for w in row)
+    return ""
+
+
+def check_asked(s):
+    """Refuse a click on such a button. Only for steps the user has not just said yes to."""
+    if s["do"] == "click_text":
+        words = s["text"]
+    elif s["do"] in ("click", "double_click"):
+        shot = pc.state()["shot"]
+        words = under(round(shot["left"] + s["x"] * shot["scale"]), round(shot["top"] + s["y"] * shot["scale"]))
+    else:
+        return
+    if ASK.search(words):
+        raise ValueError(f"that is {words!r}, which needs the user's yes first. Say what it will do, ask, and end your turn.")
+
+
 def look_at(n):
     mons = pc.monitors()
     if not 1 <= n <= len(mons):
@@ -116,7 +131,7 @@ def wait_for_new_front(before, seconds=6, app=""):
     """After opening something: aim at the window that comes up."""
     global aim
     end = time.time() + seconds
-    while time.time() < end and not os.path.exists(pc.STOP):
+    while time.time() < end and not pc.stopped():
         window, process = pc.front()
         there = pc.is_app(process, app) if app else None
         if there or there is None and window not in (before[0], 0) and pc.title(window):
@@ -131,7 +146,7 @@ def locate(s, seconds):
     """Look for words on the screen, about five times a second, until they are there. Returns physical x, y."""
     end, lines, last = time.time() + seconds, [], None
     while True:
-        if os.path.exists(pc.STOP):
+        if pc.stopped():
             raise ValueError("stopped by the user")
         img, left, top = pc.screen()
         now = img.reduce(8).convert("L").tobytes()
@@ -165,7 +180,7 @@ def wait_change(s):
         cut = lambda lo, hi: slice(math.ceil(lo * k), max(math.ceil(lo * k) + 1, int(hi * k)))  # nothing from outside
         return g[cut(*b), cut(*a)]
     first = look()
-    while time.time() < end and not os.path.exists(pc.STOP):
+    while time.time() < end and not pc.stopped():
         time.sleep(0.03)
         if pc.changed(first, look()) > 0.02:
             return watch(0.8)
@@ -189,7 +204,7 @@ def step(s):
         return pc.settle(min(15, float(s.get("amount", 5))), 0.7)
     if do == "wait":
         end = time.time() + min(15, float(s.get("amount", 1)))
-        while time.time() < end and not os.path.exists(pc.STOP):
+        while time.time() < end and not pc.stopped():
             time.sleep(0.1)
         return None
     check_game()
@@ -261,7 +276,7 @@ def watch(seconds):
     """Everything on the screen for that long, about 8 pictures a second."""
     r = reel.Reel(seconds + 2, area=shown())
     end = time.time() + seconds
-    while time.time() < end and not os.path.exists(pc.STOP):
+    while time.time() < end and not pc.stopped():
         time.sleep(0.05)
     r.stop()
     return list(r.frames)
@@ -287,7 +302,7 @@ def watch_live(seconds=2, monitor=None):
     overlay.show("working", "Watching")
     end, moved = time.time() + 45, None
     while time.time() < end:
-        if os.path.exists(pc.STOP):
+        if pc.stopped():
             live.stop()
             return [{"type": "text", "text": "STOPPED by the user. End your turn now."}], True
         live.touch()
@@ -306,44 +321,64 @@ def watch_live(seconds=2, monitor=None):
              "order (don't aim clicks with this):"}, picture(reel.strip(new, live_began))], False
 
 
-def computer(steps):
-    global aim
-    seen = pc.state().get("aim")  # Jarvis.py sent a screenshot along with the request: that is what Claude aims at
-    if seen:
-        aim, pc.looking = tuple(seen), None
-        pc.save(aim=None)
-    notes, frames, error = [], [], False
-    for s in steps:
+class Work:
+    """Steps on the PC, one after another, and what Claude has to know about them."""
+
+    def __init__(self):
+        self.notes, self.frames, self.done, self.error, self.last = [], [], [], False, None
+
+    def do(self, s, asked=True):
+        """Carry out one step. False if it failed, and then nothing after it may be done. asked: the user said yes to it."""
         overlay.show("working", describe(s))
+        self.last = s["do"]
         try:
+            if not asked:
+                check_asked(s)
             if s["do"] == "watch":
-                frames += watch(min(10, float(s.get("amount", 3))))
-                continue
-            if s["do"] == "wait_change":
-                frames += wait_change(s)
-                continue
-            note = step(s)
-            if note:
-                notes.append(note)
+                self.frames += watch(min(10, float(s.get("amount", 3))))
+            elif s["do"] == "wait_change":
+                self.frames += wait_change(s)
+            else:
+                note = step(s)
+                if note:
+                    self.notes.append(note)
         except (SystemExit, ValueError, KeyError, OSError) as e:
-            notes.append(f"Step '{describe(s)}' failed, later steps were skipped: {e}")
-            error = True
+            self.fail(describe(s), e)
+            return False
+        self.done.append(describe(s))
+        return True
+
+    def fail(self, what, why):
+        self.notes.append(f"Step '{what}' failed, later steps were skipped: {why}")
+        self.error = True
+
+    def report(self):
+        """What happened and how the screen looks now, as content for Claude. The next steps are aimed at this picture."""
+        global aim
+        if self.last not in (None, "see", "monitor", "windows", "wait", "wait_still", "watch", "wait_text", "wait_change"):
+            time.sleep(0.08)
+            pc.settle()
+        aim = pc.front()
+        img, front = pc.capture()
+        mons = pc.monitors()
+        which = f" of monitor {mons.index(pc.area()) + 1} of {len(mons)}" if len(mons) > 1 and pc.area() in mons else ""
+        notes = [*self.notes, f"Front window: {front}. Screenshot {img.width}x{img.height}{which}."]
+        content = []
+        if self.frames:
+            content = [{"type": "text", "text": "What happened, in reading order (don't aim clicks with this):"},
+                       picture(reel.strip(self.frames, self.frames[0][0]))]
+        return content + [{"type": "text", "text": "\n".join(notes)}, picture(img)]
+
+
+def computer(steps):
+    """All of these steps and then the report."""
+    work = Work()
+    for s in steps:
+        if not work.do(s):
             break
-    if os.path.exists(pc.STOP):
+    if pc.stopped():
         return [{"type": "text", "text": "STOPPED by the user. End your turn now."}], True
-    if steps and steps[-1]["do"] not in ("see", "monitor", "windows", "wait", "wait_still", "watch", "wait_text", "wait_change"):
-        time.sleep(0.08)
-        pc.settle()
-    aim = pc.front()
-    img, front = pc.capture()
-    mons = pc.monitors()
-    which = f" of monitor {mons.index(pc.area()) + 1} of {len(mons)}" if len(mons) > 1 and pc.area() in mons else ""
-    notes.append(f"Front window: {front}. Screenshot {img.width}x{img.height}{which}.")
-    content = []
-    if frames:
-        content = [{"type": "text", "text": "What happened, in reading order (don't aim clicks with this):"},
-                   picture(reel.strip(frames, frames[0][0]))]
-    return content + [{"type": "text", "text": "\n".join(notes)}, picture(img)], error
+    return work.report(), work.error
 
 
 def picture(img):
@@ -415,7 +450,7 @@ def draw(items, seconds=12):
 
 
 CALLS = {
-    "computer": computer, "watch_live": watch_live, "draw": draw, "briefing": briefing, "prompt_agent": prompt_agent, "threads": threads,
+    "watch_live": watch_live, "draw": draw, "briefing": briefing, "prompt_agent": prompt_agent, "threads": threads,
     "projects": lambda: "\n".join(f"{t}: {p}" for t, p in project_list().items()),
     "message_thread": lambda thread_id, message: t3("send", thread_id, "-", stdin=message) or "sent",
     "read_thread": lambda thread_id: t3("show", thread_id)[-6000:],
@@ -423,12 +458,15 @@ CALLS = {
 
 
 def allowed():
-    """Jarvis.py sends a request in the pause that probably ends it. Do nothing until the user really was finished."""
+    """Jarvis.py sends a request in the pause that probably ends it. Do nothing until the user really was finished,
+    and until the steps Claude wrote before this call are done ("acting")."""
     end = time.time() + 60
     while time.time() < end:
-        guess = pc.state().get("guess")
-        if guess != "wait":
-            return guess is None
+        now = pc.state()
+        if now.get("guess") == "no":
+            return False
+        if now.get("guess") is None and not now.get("acting"):
+            return True
         time.sleep(0.02)
     return False
 

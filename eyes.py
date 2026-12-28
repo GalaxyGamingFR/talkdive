@@ -26,5 +26,12 @@ def find(lines, wanted):
     return whole or part or near
 
 
+def exact(lines, wanted):
+    """Boxes of the lines that say exactly this and nothing else, as a button does."""
+    want = plain(wanted)
+    return [(row[0][1], min(w[2] for w in row), row[-1][3], max(w[4] for w in row))
+            for row in lines if want and plain(" ".join(w[0] for w in row)) == want]
+
+
 def is_blank(img):
     return float(np.asarray(img.reduce(8).convert("L")).std()) < 2

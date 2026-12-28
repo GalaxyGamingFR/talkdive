@@ -41,7 +41,7 @@ class PretendBrain:
     def drop(self):
         self.guessed = None
 
-    def ask(self, words, prompt=None):
+    def ask(self, words, prompt=None, after=False):
         self.busy = True
         events.append("ask: " + words)
 

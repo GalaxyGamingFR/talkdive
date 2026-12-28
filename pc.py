@@ -15,7 +15,7 @@ Chain steps with "then" to save time:  pc.py click 300 200 then type "hi" then k
 Every action waits while the user is using the mouse or keyboard, and refuses once they say
 "hey Jarvis, stop" (the STOP file).
 """
-import difflib, functools, json, os, re, sys, time
+import difflib, functools, json, os, re, sys, threading, time
 import overlay, settings
 from system import *
 
@@ -24,6 +24,12 @@ STOP = os.path.join(HERE, "STOP")
 STATE = os.path.join(HERE, "pc-state.json")
 SHOT = os.path.join(HERE, "screen.png")
 MAX_WIDTH = 1440
+halt = threading.Event()  # what is being done was overtaken by a new request
+
+
+def stopped():
+    return halt.is_set() or os.path.exists(STOP)
+
 
 def state():
     with Lock():
@@ -50,7 +56,7 @@ def done():
 def check_allowed():
     end = time.time() + 20
     while True:
-        if os.path.exists(STOP):
+        if stopped():
             sys.exit("STOPPED by the user. Do nothing more and end your turn.")
         if idle_ms(state().get("ours", 0)) > 1200:
             return
@@ -124,7 +130,7 @@ def settle(longest=0.8, still=0.12):
     """Return as soon as the screen has stopped changing for `still` seconds."""
     start = calm = time.time()
     last = glance()
-    while time.time() - start < longest and not os.path.exists(STOP):
+    while time.time() - start < longest and not stopped():
         time.sleep(0.03)
         now = glance()
         if changed(last, now) > 0.004:
@@ -168,6 +174,8 @@ def scroll(x, y, n):
 def type_text(text, still_ok=lambda: None):
     for n, ch in enumerate(text):
         if n % 5 == 0 or ch == "\n":
+            if stopped():
+                raise ValueError("stopped by the user")
             still_ok()
         send(*char_events(ch))
         time.sleep(0.008)
