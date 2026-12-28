@@ -41,6 +41,36 @@ for small, large, recording, want in [
     assert got == want, (small, large, recording, got)
 print("second look: ok")
 
+# The large model may write the name wrong too. That is not a request: Jarvis must keep waiting for the real one.
+J = H.Jarvis
+for text, want in [
+        ("Hey drivers", ""), ("Hey dry this", ""), ("Hey John.", ""), ("Hey, Jarvis.", ""), ("Hey service", ""),
+        ("Hey drivers, open Discord.", "open Discord"), ("Hey dry this. What time is it?", "What time is it"),
+        ("Hey, stop.", "Hey, stop"), ("Hey, join the call.", "Hey, join the call"), ("Hey, draw a circle.", "Hey, draw a circle"),
+        ("Yeah, sure.", "Yeah, sure"), ("Open Discord.", "Open Discord"), ("Hey, can you open Discord?", "Hey, can you open Discord")]:
+    assert J.request(text) == want, (text, J.request(text))
+
+
+class Hears:
+    asr, text = None, "Hey drivers"
+
+    def hear(self, _):
+        return self.text
+
+
+J.overlay.show = lambda *_: None
+ears = Hears()
+loud, still = np.full(H.BLOCK, 0.1, "f4"), np.full(H.BLOCK, 1e-5, "f4")
+rec = J.Recording(ears, np.full(H.RATE, 0.1, "f4"), 1e-5)
+for _ in range(40):  # 4 s of thinking after the name
+    assert rec.feed(still) is None and rec.likely() is None
+ears.text = "Hey drivers. Open the second tab."
+for _ in range(10):
+    assert rec.feed(loud) is None
+got = next(filter(None, (rec.feed(still) for _ in range(30))), None)
+assert got == "Open the second tab", got
+print("misheard name: ok, kept waiting for the request")
+
 
 class Rest:
     def rest(self):

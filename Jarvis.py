@@ -26,6 +26,9 @@ NAME = r"(?:jar[vbf]\w*|jerv\w*|javis|jarbis|jarfis|charvis|gervais|garvis|travi
 HEY = r"\b(?:hey|hay|hi|yo+|yeah|you|your|you're|you'll|okay|ok|hello|hate)\b[\s,.!?-]*(?:an?\s+)?"  # "yo" often comes out as "you" or "your"
 # Said alone, the name is enough: "Gil Jarvis". In the middle of a sentence it is not, or talking about it would wake it.
 JARVIS = re.compile(HEY + NAME + r"|^\W*(?:\w{1,5}\W+)?jarvis\W*$", re.I)
+# The wake phrase as the large model sometimes writes it: "Hey drivers", "Hey dry this", "Hey John". One word after "hey" is always it.
+MISHEARD = re.compile(r"^\W*(?:hey|hay|hi|yo+)\b[\s,.!?-]*(?:(?:j(?!oin)[aeo]\w*|dri\w*|dry|dar\w+|char\w+|g[ae]r\w+)\b"
+                      r"(?:\s+(?:this|is|us|his)\b)?|(?!(?:stop|cancel|quiet|bye|thanks|unmute)\b)\w+\W*$)", re.I)
 BYE = re.compile(r"[\s,.!?-]*\b(?:bye|by|buy)\b[\s,.!?-]*" + NAME + r"[\s,.!?-]*$", re.I)
 # Explaining a prompt takes thinking pauses, so wait longer before deciding it is finished.
 LONG = re.compile(r"\b(?:prompt|tell|ask|get|have)\b.{0,40}\b(?:claude?|cloud|gemini|codex|chat ?gpt|gpt|agent)\b|\bprompt\b", re.I)
@@ -130,7 +133,7 @@ def pieces(audio, longest=15):
 def request(text):
     """The words after the last "hey Jarvis", without a closing "bye Jarvis"."""
     hits = list(JARVIS.finditer(text))
-    return BYE.sub("", text[hits[-1].end():] if hits else text).strip(" ,.!?-")
+    return BYE.sub("", text[hits[-1].end():] if hits else MISHEARD.sub("", text)).strip(" ,.!?-")
 
 
 class Recording:
