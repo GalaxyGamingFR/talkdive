@@ -52,6 +52,9 @@ TOOLS = [
              "kind": {"enum": ["label", "ring", "box", "arrow"]}, "x": {"type": "number"}, "y": {"type": "number"},
              "to_x": {"type": "number"}, "to_y": {"type": "number"}, "text": {"type": "string"},
              "color": {"type": "string"}, "size": {"type": "number"}}}}}}},
+    {"name": "briefing", "description": "The user's own report: what got done, numbers, what needs them, today's plans. "
+     "Use it for \"what's my morning\", \"what did we get done\", \"what do I have today\", \"what needs me\".",
+     "inputSchema": {"type": "object", "properties": {}}},
     {"name": "projects", "description": "List the T3 Code projects a coding agent can work in.",
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "prompt_agent",
@@ -386,6 +389,18 @@ def threads(project):
     return "\n".join(f"{r['threadId']}  {r['status']}  {r['title']}" for r in rows[:25])
 
 
+def briefing():
+    """Runs the user's own command ("briefing" in settings.json) and hands over what it prints."""
+    command = settings.get("briefing")
+    if not command:
+        raise ValueError("no briefing is set up in settings.json")
+    r = subprocess.run([os.path.expanduser(x) for x in command], capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", creationflags=pc.NO_WINDOW, timeout=45)
+    if r.returncode:
+        raise ValueError((r.stderr or r.stdout).strip()[-300:])
+    return r.stdout.strip()
+
+
 def draw(items, seconds=12):
     shot = pc.state()["shot"]
     out = []
@@ -400,7 +415,7 @@ def draw(items, seconds=12):
 
 
 CALLS = {
-    "computer": computer, "watch_live": watch_live, "draw": draw, "prompt_agent": prompt_agent, "threads": threads,
+    "computer": computer, "watch_live": watch_live, "draw": draw, "briefing": briefing, "prompt_agent": prompt_agent, "threads": threads,
     "projects": lambda: "\n".join(f"{t}: {p}" for t, p in project_list().items()),
     "message_thread": lambda thread_id, message: t3("send", thread_id, "-", stdin=message) or "sent",
     "read_thread": lambda thread_id: t3("show", thread_id)[-6000:],

@@ -5,6 +5,7 @@
   "agents": {
     "claude": ["claudeAgent", "claude-opus-5-6"]
   },
+  "briefing": null,
   "app_aliases": {
     "browser": "firefox",
     "minecraft": "minecraft launcher"
