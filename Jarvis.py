@@ -11,10 +11,11 @@ listens. It takes one request, unmutes at once, and needs "hey Jarvis" again for
 """
 import json, os, queue, re, subprocess, sys, threading, time, uuid
 import numpy as np
-import callcheck, lines, orders, overlay, pc, reel, settings, speech, system, tools
+import agents, callcheck, dictate, lines, orders, overlay, pc, reel, settings, speech, system, tools
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-BIG = os.path.join(HERE, "model-parakeet")  # hears unclear speech far better than small models
+_V3 = os.path.join(HERE, "model-parakeet-v3")
+BIG = settings.path("asr_model") or (_V3 if os.path.exists(os.path.join(_V3, "tokens.txt")) else os.path.join(HERE, "model-parakeet"))
 CLAUDE = settings.path("claude", system.CLAUDE)
 ACCOUNT = settings.path("claude_config_dir")  # another signed-in Claude Code account, or None for the usual one
 MODEL, EFFORT = "claude-sonnet-5-6", "low"
@@ -57,6 +58,12 @@ SCREENS = re.compile(r"\b(?:monitors?|screens|displays?|(?:other|second|left|rig
 NOISE = re.compile(r"^(?:you|the|uh+|um+|hmm+|mm+|oh|ah|so|and|okay|ok|i|a)?$", re.I)
 STOP = re.compile(r"^(?:stop|cancel|k[ea]ns[ea]l(?: k\w*)?|never ?mind|shut up|be quiet|quiet|wait stop)(?: it| that| now| please)?$", re.I)
 OPEN = re.compile(r"^(?:can you |could you |please )*(?:open|launch|start)(?: up)? (.+?)(?: for me| please| now)*$", re.I)
+AGENT_ALLOW = re.compile(r"^(?:(?:yes|yeah|ok|okay|please)\s+)*(?:allow|approve)(?: (?:it|that|this|them|the command|the request))?(?: please| now)?$", re.I)
+AGENT_DENY = re.compile(r"^(?:(?:no|please)\s+)*(?:deny|reject|block|refuse|don'?t allow)(?: (?:it|that|this|them|the command|the request))?(?: please| now)?$", re.I)
+AGENT_STATUS = re.compile(r"^(?:(?:can you |please )*(?:check |show |tell me )?(?:my )?(?:coding )?agents?(?: status)?|what are my agents doing|are any agents waiting|any agents? (?:running|waiting|done))$", re.I)
+CLAUDE_USAGE = re.compile(r"^(?:(?:can you |please )*(?:check |show |what'?s |what is )?(?:my )?claude (?:usage|limits?|quota)|how much claude (?:usage|quota|limit) (?:do i have|is) left)$", re.I)
+DICTATE = re.compile(r"^(?:(?:can you |please )*(?:dictate|write out|type out)\s+)(.+)$", re.I)
+LAST_DICTATION = re.compile(r"^(?:(?:can you |please )*(?:paste |insert |retype )?(?:my )?last dictation)$", re.I)
 
 
 # Not for the quick model: what needs thought or taste, or does something to other people, money or files.
@@ -299,6 +306,7 @@ class Brain:
         self.model, self.ids = None, set()
         self.question = 0.0    # when it last asked the user something, 0 if it said something else since
         self.reel, self.live = None, False
+        self._controls = {}    # request_id -> (Event, [response])
         self.lock, self.state, self.hands = threading.Lock(), threading.RLock(), threading.Lock()
 
     @property
@@ -338,7 +346,34 @@ class Brain:
         self.proc.stdin.flush()
 
     def control(self, **request):
-        self.write({"type": "control_request", "request_id": str(uuid.uuid4()), "request": request})
+        rid = str(uuid.uuid4())
+        self.write({"type": "control_request", "request_id": rid, "request": request})
+        return rid
+
+    def ask_control(self, timeout=8, **request):
+        """Send a control_request to the warm Claude session and wait for its control_response."""
+        if not self.proc or self.proc.poll() is not None:
+            return None
+        rid = str(uuid.uuid4())
+        done, box = threading.Event(), [None]
+        with self.state:
+            self._controls[rid] = (done, box)
+        try:
+            self.write({"type": "control_request", "request_id": rid, "request": request})
+            done.wait(timeout)
+            return box[0]
+        except OSError:
+            return None
+        finally:
+            with self.state:
+                self._controls.pop(rid, None)
+
+    def usage(self):
+        """Query Claude subscription limits without spending tokens."""
+        resp = self.ask_control(timeout=8, subtype="get_usage")
+        if isinstance(resp, dict):
+            return agents.parse_claude_usage(resp)
+        return agents.probe_claude_usage(CLAUDE, ACCOUNT)
 
     def use(self, model):
         if model != self.model:
@@ -487,6 +522,15 @@ class Brain:
                 continue
             kind = m.get("type")
             self.id = m.get("session_id") or self.id
+            if kind == "control_response":
+                resp = m.get("response") or {}
+                rid = resp.get("request_id") or m.get("request_id")
+                with self.state:
+                    waiter = self._controls.get(rid)
+                if waiter:
+                    waiter[1][0] = resp.get("response") if resp.get("subtype") == "success" else None
+                    waiter[0].set()
+                continue
             if kind == "user" and m.get("uuid") in self.ids:
                 current = m["uuid"]
                 continue
@@ -613,7 +657,7 @@ class Brain:
         if failed:
             self.log("hey Jarvis failed: " + str(m.get("result"))[:300])
         if not os.path.exists(pc.STOP):
-            self.say("Sorry, that didn't work." if failed else text)
+            self.say(agents.spoken_error(m.get("result")) if failed else text)
 
     def talk(self, text):
         """Speak in the middle of the work, only while it watches live. Watching goes on meanwhile."""
@@ -624,7 +668,7 @@ class Brain:
     def say(self, text):
         if not text.strip(" ."):
             return overlay.show("done", "Done")
-        overlay.show("done", text)
+        overlay.show("ask" if self.question else "done", text)
         self.speaking = True
         try:
             pc.say(text)
@@ -795,6 +839,43 @@ def run(words, brain, talking=False, given="", done=()):
         os.remove(pc.STOP)
     overlay.show("working", words)
     try:
+        clean = words.strip(" .!?")
+        if not brain.busy and not given:
+            st = agents.store()
+            if st and st.has_pending():
+                if AGENT_ALLOW.fullmatch(clean):
+                    spoken = st.decide("allow")
+                    if spoken:
+                        background(brain.say, spoken)
+                        return spoken
+                if AGENT_DENY.fullmatch(clean):
+                    spoken = st.decide("deny")
+                    if spoken:
+                        background(brain.say, spoken)
+                        return spoken
+            if AGENT_STATUS.fullmatch(clean) and st:
+                spoken = st.summary()
+                background(brain.say, spoken)
+                return spoken
+            if CLAUDE_USAGE.fullmatch(clean):
+                def _check_usage():
+                    brain.say(agents.format_usage(brain.usage()))
+                background(_check_usage)
+                return "Claude usage"
+            m_dict = DICTATE.match(clean)
+            if m_dict:
+                res = dictate.insert(m_dict[1])
+                brain.log(f"hey Jarvis: dictated ({res['reason']})")
+                orders.did.append("dictated text")
+                return "Dictated" if res["inserted"] else "Copied to clipboard"
+            if LAST_DICTATION.fullmatch(clean):
+                last_entry = dictate.History().latest()
+                if not last_entry:
+                    background(brain.say, "No saved dictation yet.")
+                    return "No dictation"
+                res = dictate.insert(last_entry["text"])
+                brain.log(f"hey Jarvis: re-pasted last dictation ({res['reason']})")
+                return "Dictated" if res["inserted"] else "Copied to clipboard"
         app = OPEN.match(words) if not brain.busy and not given else None
         if app and not re.search(r"\b(?:and|then)\b", app[1], re.I):
             opened = pc.open_app(app[1])

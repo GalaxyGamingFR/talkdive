@@ -19,9 +19,11 @@ work, and "turn off" or Esc twice ends the session. "Hey Claude" and "bye Claude
 | `tools.py` | What Jarvis can do on the PC. No shell or file access, because speech gets misheard |
 | `on_windows.py`, `on_mac.py` | The parts that differ per system; `system.py` picks one |
 | `pc.py`, `eyes.py`, `reel.py` | Mouse, keyboard and windows; reading words on the screen; live video as filmstrips |
-| `speech.py`, `overlay.py` | The voice; the orb, captions and drawings |
+| `speech.py`, `overlay.py` | The voice (ElevenLabs, local Supertonic-3 or Kokoro); the orb, captions, approval cards and drawings |
+| `agents.py` | Local hook bridge for Claude Code, Codex and Cursor (voice approvals, completion alerts, zero-token Claude usage check) |
+| `dictate.py` | Verified dictation into any app with clipboard restore, window lock and local history |
 | `settings.py` | Reads your own settings |
-| `callcheck.py` | Notices voice calls, so Jarvis does not keep you muted |
+| `callcheck.py` | Notices voice/video calls and cameras, so Jarvis does not keep you muted |
 | `DictationMute.cs` | Windows only: holds F24 (Discord push to mute) while T3 Code records |
 
 Wake phrases and speech are recognised locally. Requests and screenshots go to Claude. The text of
@@ -50,17 +52,18 @@ and agent threads.
    | Folder | Download |
    | --- | --- |
    | `model` | `asr-models/sherpa-onnx-moonshine-tiny-en-int8.tar.bz2` |
-   | `model-parakeet` | `asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2` |
-   | `voice` | `tts-models/kokoro-multi-lang-v1_0.tar.bz2` |
+   | `model-parakeet-v3` | `asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2` (or `model-parakeet` for v2) |
+   | `voice-supertonic` | `tts-models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2` (or `voice` for Kokoro) |
 
    On a Mac this does all three:
    ```
    get() { mkdir -p $1; curl -L https://github.com/k2-fsa/sherpa-onnx/releases/download/$2.tar.bz2 | tar xj -C $1 --strip-components 1; }
    get model asr-models/sherpa-onnx-moonshine-tiny-en-int8
-   get model-parakeet asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8
-   get voice tts-models/kokoro-multi-lang-v1_0
+   get model-parakeet-v3 asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8
+   get voice-supertonic tts-models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11
    ```
-3. For the ElevenLabs voice, put `ELEVENLABS_API_KEY=...` in a file named `.env` here. Without it, the local Kokoro voice speaks.
+3. For the ElevenLabs voice, put `ELEVENLABS_API_KEY=...` in a file named `.env` here. Without it, the local Supertonic-3 (or Kokoro) voice speaks.
+4. Optional: run `venv/Scripts/python agents.py install` (or `venv/bin/python agents.py install` on Mac) to hook Claude Code, Codex and Cursor into Talkdive so permission prompts pop up in the overlay and can be answered by voice ("allow", "deny", "agent status"). Run `agents.py uninstall` to remove only Talkdive's entries.
 4. Optional: copy `settings.example.json` to `settings.json` and change what you need: where Claude Code is, which
    account it uses, the T3 Code providers, and your own names for apps.
 5. Optional: write a `JARVIS.local.md` with what Jarvis should know about you, such as your name, your projects and

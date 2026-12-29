@@ -14,9 +14,16 @@
 - `tools.py`: the only things Jarvis can do on the PC: the steps (class `Work`, run inside `Jarvis.py`) and an MCP server for
   the rest. It has no shell and no file access on purpose: speech gets misheard.
 - `pc.py`: screenshot, mouse, keyboard, windows, apps, voice. Waits while the user is using the mouse.
-- `speech.py`: Jarvis's voice, from ElevenLabs. When that fails (offline, used up) Kokoro on this PC speaks and the log says
-  why; after that the Windows voice. `speech.py george "text"` plays one, `speech.py local:george "text"` a Kokoro one.
-  Kokoro silently skips words missing from its lexicons, so `readable` respells them.
+- `speech.py`: Jarvis's voice, from ElevenLabs. When that fails (offline, used up) Supertonic-3 (`voice-supertonic/`) or
+  Kokoro (`voice/`) speaks locally and the log says why; after that the OS voice. `speech.py george "text"` plays one,
+  `speech.py local:m1 "text"` (or `local:george`) plays a local voice.
+- `agents.py`: local HTTP bridge (`127.0.0.1:8789`) and idempotent hook installer (`agents.py install|uninstall|status`)
+  for Claude Code, Codex and Cursor. Surfaces pending permissions in the overlay (`ask` card), answers them by voice
+  ("allow" / "deny"), reports status ("agent status"), probes Claude plan limits with zero tokens (`get_usage`), and
+  classifies API/quota/network failures. Always fails open if Talkdive is not running.
+- `dictate.py`: verified dictation into any focused app (`"dictate ..."`, `"last dictation"`). Snapshots and restores the
+  user's clipboard, locks to the target window, highlights the focused field, and falls back to clipboard + `dictations.jsonl`
+  history if focus shifts or the target is blocked.
 - `eyes.py`: finds words on the screen, read by the system's own text recognition (0.2 s, no AI, no internet).
 - `reel.py`: live video. Records the screen into memory (never to disk) and makes timed filmstrips of it.
 - `overlay.py`: the orb and caption at the top, the glow around the mouse, what `draw` draws, and Esc twice to
@@ -51,11 +58,12 @@ sentence that sounds finished 0.4 s before that wait ends. Its answer is kept ba
 
 ## Hearing
 
-Requests go through Parakeet 0.6b v2 (about 700 MB while in use). It waits 1 s of quiet after a whole sentence and 2 s
+Requests go through Parakeet 0.6b (`model-parakeet-v3` if present, else `model-parakeet`; about 700 MB while in use). It waits 1 s of quiet after a whole sentence and 2 s
 after an unfinished one. The wake phrase uses tiny Moonshine, which returns nothing for most short "hey Claude"s said alone,
 so then Parakeet looks at the same audio (`Ears.glance`); it therefore stays loaded all the time.
 It also looks again when the small model hears a near miss ("hey Java"). Look for "near miss" in
-the log and add what it heard to `NAME` in `Jarvis.py`.
+the log and add what it heard to `NAME` in `Jarvis.py`. `pick_mics` avoids Bluetooth headset mics (AirPods, Hands-Free)
+when a built-in or wired mic is available so headphone audio does not drop to call quality.
 
 ## Acting early and watching
 
@@ -76,13 +84,14 @@ the log and add what it heard to `NAME` in `Jarvis.py`.
 - `NO_INPUT` in `tools.py`: games with anti-cheat, where Jarvis never presses anything. Never remove one: it risks a ban.
 - A session holds F24, so it must always be easy to end. `leaving` in `Jarvis.py`: "turn off", "stop listening", "bye
   Claude/Jarvis", "that's all" end it at once. Other wordings reach Claude, which answers `[off]`. Esc twice always ends it.
-- `callcheck.py`: is Discord (or Zoom, Teams, WhatsApp) using a mic? Then one request per "hey Jarvis", unmuted right after.
+- `callcheck.py`: is a call app (Discord, Zoom, Teams, WhatsApp, FaceTime, Slack, OBS, Loom), a browser mic, or any webcam
+  active? Then one request per "hey Jarvis", unmuted right after.
 - The orb stays up for the whole session. No orb means not listening for requests.
 
 ## Tests
 
 GitHub Actions runs `test\real_mac.py` on real Macs; push a branch to test Mac changes. It moves the mouse and types.
-On Windows, run with `venv\Scripts\python.exe`. Without AI: `test\aim.py` (input safety), `test\wake.py` (misheard name, lost and new mics), `test\off.py` (ending a session; `off.py words`
+On Windows, run with `venv\Scripts\python.exe`. Without AI: `test\upgrades.py`, `test\aim.py` (input safety), `test\wake.py` (misheard name, lost and new mics), `test\off.py` (ending a session; `off.py words`
 checks only the phrases), `test\talk.py` (acts while talking), `test\see.py` (finds words, notices change), `test\short.py`,
 `test\session.py`, `test\monitors.py`, `test\bar.py`, `test\steps.py` (steps while Claude writes, stop, corrections), `test\ask.py` (recognises Send and Delete), `test\video.py` (add `claude` for a real session). `test\check.py` needs
 spoken clips (`.wav`) in `test`. `test\live.py "request"` sends a real request, typed. `test\quality.py`: real Claude on drawn screens, is it right and how fast; run it after changing `JARVIS.md` or a model. `test\real_windows.py` takes the mouse, so it runs on GitHub.

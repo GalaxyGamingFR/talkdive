@@ -17,7 +17,7 @@ jobs:
       - uses: actions/setup-python@v6
         with: {python-version: "3.12", cache: pip}
       - run: pip install -r requirements.txt
-      - run: python test/aim.py && python test/off.py words && python test/steps.py && python test/ask.py
+      - run: python test/aim.py && python test/off.py words && python test/steps.py && python test/ask.py && python test/upgrades.py
       - run: python test/real_mac.py
       - uses: actions/upload-artifact@v5
         if: always()
@@ -50,6 +50,7 @@ jobs:
       - run: python test/off.py words
       - run: python test/steps.py
       - run: python test/ask.py
+      - run: python test/upgrades.py
       - run: python test/real_windows.py
       - uses: actions/upload-artifact@v5
         if: failure()

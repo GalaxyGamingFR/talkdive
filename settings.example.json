@@ -2,6 +2,15 @@
   "claude": "~/.local/bin/claude.exe",
   "claude_config_dir": null,
   "elevenlabs_env": ".env",
+  "local_voice": "m1",
+  "tts_speed": 1.1,
+  "tts_lang": "en",
+  "tts_steps": 5,
+  "tts_provider": "cpu",
+  "asr_provider": "cpu",
+  "agent_bridge": true,
+  "agent_port": 8789,
+  "agent_auto_approve": [],
   "agents": {
     "claude": ["claudeAgent", "claude-opus-5-6"]
   },

@@ -11,6 +11,7 @@ import settings
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FOLDER = os.path.join(HERE, "voice")
+SUPERTONIC_FOLDER = os.path.join(HERE, "voice-supertonic")
 KEYS = settings.path("elevenlabs_env", ".env")  # a file with ELEVENLABS_API_KEY=...
 CLOUD_VOICE, CLOUD_MODEL, CLOUD_RATE = "george", "eleven_v4_turbo", 24000
 # Free accounts can only use these standard voices, not the ones from the voice library.
@@ -19,18 +20,20 @@ CLOUD = {"george": "JBFqnCBsd6RMkjVDRZzb", "daniel": "onwK4e9ZLuTAKqWW03F9",  # 
          "brian": "nPczCjzI2devNBz1zQrb", "eric": "cjVigY5qzO86Huf0OWal", "roger": "CwhRBWXzGAHq8TQ4Fs17",
          "chris": "iP95p4xoKVk53GoZ742B", "will": "bIHbv24MWmeRgasZH58o", "bella": "hpp4J3VqNfWAUOO0d1Us",
          "sarah": "EXAVITQu4vr4xnSDxMaL", "river": "SAz9YHcvj6GT2YYXdXww"}   # American
-VOICE, SPEED = "george", 1.1   # Kokoro
+VOICE, SPEED = settings.get("local_voice", "george"), float(settings.get("tts_speed", 1.1))
+SUPERTONIC_VOICES = {"f1": 0, "f2": 1, "f3": 2, "f4": 3, "f5": 4,
+                     "m1": 5, "m2": 6, "m3": 7, "m4": 8, "m5": 9}
 VOICES = {"alloy": 0, "aoede": 1, "bella": 2, "heart": 3, "jessica": 4, "kore": 5, "nicole": 6, "nova": 7, "river": 8,
           "sarah": 9, "sky": 10, "adam": 11, "echo": 12, "eric": 13, "fenrir": 14, "liam": 15, "michael": 16,
           "onyx": 17, "puck": 18,  # up to here American, from here British
           "alice": 20, "emma": 21, "isabella": 22, "lily": 23, "daniel": 24, "fable": 25, "george": 26, "lewis": 27}
-# The model silently leaves out words it has no pronunciation for, so spell those with words it knows.
+# The Kokoro model silently leaves out words it has no pronunciation for, so spell those with words it knows.
 SAY_AS = {"github": "git hub",
           "youtube": "you tube", "tiktok": "tick tock", "ok": "okay"}
 LETTERS = dict(zip("abcdefghijklmnopqrstuvwxyz", "ay bee see dee ee eff gee aitch eye jay kay ell em en oh pee cue are "
                                                  "ess tee you vee double-you ex why zed".split()))
 _line, _skip_until = None, 0.0   # an open connection to ElevenLabs; when to try it again after a failure
-_lock, _tts, _known, _used = threading.Lock(), None, set(), 0.0
+_lock, _tts, _backend, _known, _used = threading.Lock(), None, None, set(), 0.0
 
 
 def log(text):
@@ -100,15 +103,72 @@ def cloud(text, voice=None):
             line.close()
 
 
+def _pick_onnx(folder, stem):
+    for suffix in (".int8.onnx", ".onnx"):
+        path = os.path.join(folder, stem + suffix)
+        if os.path.exists(path):
+            return path
+    return ""
+
+
+def _supertonic_folder():
+    """Folder containing Supertonic-3 ONNX weights, if installed."""
+    candidates = [settings.path("tts_model"), SUPERTONIC_FOLDER, FOLDER]
+    for folder in candidates:
+        if folder and os.path.exists(os.path.join(folder, "tts.json")) and _pick_onnx(folder, "vocoder"):
+            return folder
+    return None
+
+
+def _supertonic_sid(voice):
+    name = (voice or VOICE or "m1").lower()
+    if name in SUPERTONIC_VOICES:
+        return SUPERTONIC_VOICES[name]
+    if name.isdigit():
+        return max(0, min(9, int(name)))
+    # Map Kokoro female voice names to F1 and male/default names to M1.
+    female = {"alloy", "aoede", "bella", "heart", "jessica", "kore", "nicole", "nova", "river",
+              "sarah", "sky", "alice", "emma", "isabella", "lily"}
+    return 0 if name in female else 5
+
+
+def _load_supertonic(s, folder):
+    p = lambda n: os.path.join(folder, n)
+    st = s.OfflineTtsSupertonicModelConfig(
+        duration_predictor=_pick_onnx(folder, "duration_predictor"),
+        text_encoder=_pick_onnx(folder, "text_encoder"),
+        vector_estimator=_pick_onnx(folder, "vector_estimator"),
+        vocoder=_pick_onnx(folder, "vocoder"),
+        tts_json=p("tts.json"),
+        unicode_indexer=p("unicode_indexer.bin"),
+        voice_style=p("voice.bin"),
+    )
+    provider = settings.get("tts_provider", "cpu")
+    try:
+        tts = s.OfflineTts(s.OfflineTtsConfig(model=s.OfflineTtsModelConfig(
+            num_threads=4, provider=provider, supertonic=st)))
+    except Exception:
+        if provider == "cpu":
+            raise
+        tts = s.OfflineTts(s.OfflineTtsConfig(model=s.OfflineTtsModelConfig(
+            num_threads=4, provider="cpu", supertonic=st)))
+    return tts
+
+
 def load():
-    global _tts, _used
+    global _tts, _backend, _used
     import sherpa_onnx as s
     with _lock:
         _used = time.time()
         if _tts:
             return _tts
+        st_dir = _supertonic_folder() if hasattr(s, "OfflineTtsSupertonicModelConfig") else None
+        if st_dir:
+            tts = _load_supertonic(s, st_dir)
+            _tts, _backend = tts, "supertonic"
+            return tts
         p = lambda n: os.path.join(FOLDER, n)
-        first = "lexicon-gb-en.txt" if VOICES[VOICE] >= 20 else "lexicon-us-en.txt"
+        first = "lexicon-gb-en.txt" if VOICES.get(VOICE, 26) >= 20 else "lexicon-us-en.txt"
         words = [p(first), *filter(os.path.exists, [p("lexicon-extra.txt")])]  # your own pronunciations, optional
         if not _known:
             for path in words:
@@ -117,16 +177,16 @@ def load():
         tts = s.OfflineTts(s.OfflineTtsConfig(model=s.OfflineTtsModelConfig(num_threads=4,
             kokoro=s.OfflineTtsKokoroModelConfig(model=p("model.onnx"), voices=p("voices.bin"), tokens=p("tokens.txt"),
                                                  data_dir=p("espeak-ng-data"), lexicon=",".join(words)))))
-        tts.generate("Hi.", sid=VOICES[VOICE])
-        _tts = tts
+        tts.generate("Hi.", sid=VOICES.get(VOICE, 26))
+        _tts, _backend = tts, "kokoro"
         return tts
 
 
 def rest():
     """Give the memory back after three quiet minutes."""
-    global _tts
+    global _tts, _backend
     if _tts and time.time() - _used > 180:
-        _tts = None
+        _tts, _backend = None, None
 
 
 def known(word):
@@ -194,13 +254,35 @@ def parts(text):
     return [p for p in re.split(r"(?<=[.!?;:])\s+", text) if re.search(r"\w", p)]
 
 
+def clean_supertonic(text):
+    """Strip markdown and noisy punctuation for Supertonic-3 without Kokoro's lexicon splitting."""
+    text = re.sub(r"https?://(?:www\.)?([^\s/]+)\S*", r"\1", text).replace("’", "'")
+    text = re.sub(r"[*_`#|<>\[\]{}~\\]+", " ", text)
+    return " ".join(text.split())
+
+
 def make(text, voice=None):
     """Yields (samples, rate) for one sentence after another."""
     global _used
     import numpy as np
+    import sherpa_onnx as s
     tts = load()
+    if _backend == "supertonic":
+        sid = _supertonic_sid(voice)
+        lang = settings.get("tts_lang", "en")
+        steps = int(settings.get("tts_steps", 5))
+        for part in parts(clean_supertonic(text)):
+            gc = s.GenerationConfig()
+            gc.sid = sid
+            gc.speed = SPEED
+            gc.num_steps = steps
+            gc.extra = {"lang": lang}
+            a = tts.generate(part, gc)
+            _used = time.time()
+            yield np.r_[np.asarray(a.samples, "f4"), np.zeros(a.sample_rate // 8, "f4")], a.sample_rate
+        return
     for part in parts(readable(text)):
-        a = tts.generate(part, sid=VOICES[voice or VOICE], speed=SPEED)
+        a = tts.generate(part, sid=VOICES.get(voice or VOICE, 26), speed=SPEED)
         _used = time.time()
         yield np.r_[np.asarray(a.samples, "f4"), np.zeros(a.sample_rate // 8, "f4")], a.sample_rate
 

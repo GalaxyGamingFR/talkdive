@@ -8,7 +8,7 @@ DictationMute.exe holds F24 while T3 Code records, which is how this script know
 import atexit, faulthandler, os, queue, re, sys, time
 import numpy as np
 import sherpa_onnx
-import Jarvis, overlay, speech, system
+import Jarvis, agents, overlay, speech, system
 from system import BACKSPACE, DICTATION, SEND, TO_END, MessageBox, is_recording, press
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -20,6 +20,8 @@ WINDOW = 2 * RATE          # look at this much audio
 QUIET = 0.0003             # never recognise anything below this level...
 OVER_NOISE = 2.5           # ...or below this many times the mic's own background noise
 SKIP = ("headset", "hands-free", "steam streaming", "sound mapper")  # opening a Bluetooth mic ruins its audio
+BLUETOOTH_MIC = ("airpods", "headset", "hands-free", "beats", "bose", "wh-1000", "wf-1000", "jabra", "galaxy buds", "bluetooth")
+BUILTIN_MIC = ("macbook", "built-in", "internal microphone", "microphone array")
 # Recognisers often write "Claude" as "cloud", so that counts too.
 NAME = r"(?:claude?|clawd|clawed|clode?|cloud|clot|claw|klaude?|klode?|glaude?|glod|quad|quod)(?:'?s)?\b"
 NEAR = re.compile(r"\b(?:hey|hay|hi|yo|bye|by|buy)\b[\s,.!?-]*[ckgqj]\w*|\bbike[\s,.!?-]*l\w*", re.I)  # logged to help tuning
@@ -68,11 +70,20 @@ class Detector:
 
     @staticmethod
     def load(folder=MODEL):
+        import settings
         p = lambda n: os.path.join(folder, n)
-        if os.path.exists(p("joiner.int8.onnx")):  # Parakeet, the large model
-            return sherpa_onnx.OfflineRecognizer.from_transducer(
-                encoder=p("encoder.int8.onnx"), decoder=p("decoder.int8.onnx"), joiner=p("joiner.int8.onnx"),
-                tokens=p("tokens.txt"), num_threads=4, model_type="nemo_transducer")
+        provider = settings.get("asr_provider", "cpu")
+        if os.path.exists(p("joiner.int8.onnx")) or os.path.exists(p("joiner.onnx")):  # Parakeet v2 or v3
+            ext = ".int8.onnx" if os.path.exists(p("joiner.int8.onnx")) else ".onnx"
+            kw = dict(encoder=p("encoder" + ext), decoder=p("decoder" + ext), joiner=p("joiner" + ext),
+                      tokens=p("tokens.txt"), num_threads=4, model_type="nemo_transducer", provider=provider)
+            try:
+                return sherpa_onnx.OfflineRecognizer.from_transducer(**kw)
+            except Exception:
+                if provider == "cpu":
+                    raise
+                kw["provider"] = "cpu"
+                return sherpa_onnx.OfflineRecognizer.from_transducer(**kw)
         return sherpa_onnx.OfflineRecognizer.from_moonshine(
             preprocessor=p("preprocess.onnx"), encoder=p("encode.int8.onnx"),
             uncached_decoder=p("uncached_decode.int8.onnx"),
@@ -189,6 +200,27 @@ def toggle(want):
     log(("hey Claude: " if want else "bye Claude: ") + result)
 
 
+def pick_mics(devices, default_name, allow_extra=True):
+    """Choose safe input devices, avoiding Bluetooth headset mics that drop headphone audio to call quality."""
+    valid = [(i, d) for i, d in enumerate(devices) if d["hostapi"] == 0 and d["max_input_channels"]]
+    target_default = default_name
+    if any(w in default_name.lower() for w in BLUETOOTH_MIC):
+        builtin = next((d["name"] for _, d in valid if any(b in d["name"].lower() for b in BUILTIN_MIC)), None)
+        if not builtin:
+            builtin = next((d["name"] for _, d in valid
+                            if not any(w in d["name"].lower() for w in (*SKIP, *BLUETOOTH_MIC))), None)
+        if builtin:
+            target_default = builtin
+    chosen = []
+    for i, d in valid:
+        low = d["name"].lower()
+        if d["name"] == target_default:
+            chosen.append((i, d["name"]))
+        elif allow_extra and not any(w in low for w in (*SKIP, *BLUETOOTH_MIC)):
+            chosen.append((i, d["name"]))
+    return chosen, target_default
+
+
 def open_mics(sd, asr, blocks, streams, ears, heard):
     """Open the default mic plus other safe ones; returns {device index: (name, Detector)}.
     `heard` gets the time each one last sent audio."""
@@ -198,23 +230,21 @@ def open_mics(sd, asr, blocks, streams, ears, heard):
 
     mics = {}
     default = sd.query_devices(kind="input")["name"]
-    for i, d in enumerate(sd.query_devices()):
-        if d["hostapi"] != 0 or not d["max_input_channels"]:
-            continue
-        if d["name"] != default and (not system.extra_mics() or any(w in d["name"].lower() for w in SKIP)):
-            continue
+    chosen, effective = pick_mics(sd.query_devices(), default, system.extra_mics())
+    for i, name in chosen:
         try:
             st = sd.InputStream(samplerate=RATE, channels=1, dtype="float32", blocksize=BLOCK, device=i,
                                 callback=lambda data, *_, i=i: arrived(i, data))
             heard[i] = time.time()
             st.start()
             streams.append(st)
-            mics[i] = (d["name"], Detector(asr, ears))
+            mics[i] = (name, Detector(asr, ears))
         except Exception as e:
-            log(f"could not open {d['name']}: {e}")
+            log(f"could not open {name}: {e}")
     if not mics:
         raise RuntimeError("no microphone")
-    log("listening on " + ", ".join(n for n, _ in mics.values()) + f" (default: {default})")
+    note = f" (default: {default}; avoided Bluetooth mic -> {effective})" if effective != default else f" (default: {default})"
+    log("listening on " + ", ".join(n for n, _ in mics.values()) + note)
     return mics
 
 
@@ -298,6 +328,9 @@ def main():
     ears.warm()  # and it stays loaded: loading takes too long once "hey Claude" is being said
     brain = Jarvis.Brain(log)
     overlay.start()
+    import settings
+    if settings.get("agent_bridge", True):
+        agents.start_server(log)
     while True:
         streams, blocks, heard, began = [], queue.Queue(), {}, time.time()
         try:

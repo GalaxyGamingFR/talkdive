@@ -406,6 +406,35 @@ def mic_users():
             if any(_audio_numbers(p, "piri")) and _audio_numbers(p, "ppid")}
 
 
+try:
+    _cmio = ctypes.CDLL("/System/Library/Frameworks/CoreMediaIO.framework/CoreMediaIO")
+except OSError:
+    _cmio = None
+
+
+def camera_users():
+    """Returns {'camera'} if any macOS camera device is currently running (via CoreMediaIO)."""
+    if not _cmio:
+        return set()
+    code = lambda s: struct.unpack(">I", s.encode())[0]
+    addr = _Address(code("dev#"), code("glob"), 0)
+    size = ctypes.c_uint32()
+    if _cmio.CMIOObjectGetPropertyDataSize(1, ctypes.byref(addr), 0, None, ctypes.byref(size)) or size.value < 4:
+        return set()
+    devs = (ctypes.c_uint32 * (size.value // 4))()
+    used = ctypes.c_uint32()
+    if _cmio.CMIOObjectGetPropertyData(1, ctypes.byref(addr), 0, None, size.value, ctypes.byref(used), devs):
+        return set()
+    run_addr = _Address(code("gone"), code("glob"), 0)
+    for dev in devs[:used.value // 4]:
+        flag = ctypes.c_uint32()
+        out = ctypes.c_uint32()
+        if not _cmio.CMIOObjectGetPropertyData(dev, ctypes.byref(run_addr), 0, None, 4, ctypes.byref(out), ctypes.byref(flag)):
+            if flag.value:
+                return {"camera"}
+    return set()
+
+
 def mics():
     """Changes when a microphone is plugged in or out, or when another one becomes the default."""
     return _audio_numbers(1, "dev#") + _audio_numbers(1, "dIn ")
@@ -591,3 +620,58 @@ def main_size():
     """Width and height of the main monitor."""
     b = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
     return round(b.size.width), round(b.size.height)
+
+
+def top_inset():
+    """Anchor cleanly below a MacBook notch when present, else use TOP."""
+    try:
+        screen = AppKit.NSScreen.mainScreen()
+        if screen and hasattr(screen, "safeAreaInsets"):
+            top = round(screen.safeAreaInsets().top)
+            if top > 0:
+                return top + 4
+    except Exception:
+        pass
+    return TOP
+
+
+def focused_rect():
+    """(left, top, right, bottom) of the focused UI element on macOS, or None."""
+    try:
+        app = _ask(AX.AXUIElementCreateSystemWide(), "AXFocusedApplication")
+        el = _ask(app, "AXFocusedUIElement") if app is not None else None
+        if el is None:
+            return None
+        pos = _ask(el, "AXPosition")
+        size = _ask(el, "AXSize")
+        if pos is None or size is None:
+            return None
+        ok_p, pt = AX.AXValueGetValue(pos, AX.kAXValueCGPointType, None)
+        ok_s, sz = AX.AXValueGetValue(size, AX.kAXValueCGSizeType, None)
+        if not (ok_p and ok_s):
+            return None
+        if sz.width < 12 or sz.height < 12 or sz.width > 1800 or sz.height > 900:
+            return None
+        return round(pt.x), round(pt.y), round(pt.x + sz.width), round(pt.y + sz.height)
+    except Exception:
+        return None
+
+
+def clipboard_get():
+    """Current plain-text clipboard contents, or None."""
+    try:
+        pb = AppKit.NSPasteboard.generalPasteboard()
+        val = pb.stringForType_(AppKit.NSPasteboardTypeString)
+        return str(val) if val is not None else None
+    except Exception:
+        return None
+
+
+def clipboard_set(text):
+    """Put plain text on the macOS clipboard. Returns True on success."""
+    try:
+        pb = AppKit.NSPasteboard.generalPasteboard()
+        pb.clearContents()
+        return bool(pb.setString_forType_(str(text), AppKit.NSPasteboardTypeString))
+    except Exception:
+        return False

@@ -332,6 +332,36 @@ def mic_users():
     return names
 
 
+def camera_users():
+    """Names of programs currently holding a webcam on Windows (via ConsentStore registry)."""
+    import winreg
+    active = set()
+    root = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam"
+
+    def scan(subpath):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subpath) as key:
+                count = winreg.QueryInfoKey(key)[0]
+                for i in range(count):
+                    name = winreg.EnumKey(key, i)
+                    if name == "NonPackaged":
+                        scan(subpath + "\\" + name)
+                        continue
+                    try:
+                        with winreg.OpenKey(key, name) as sub:
+                            start, _ = winreg.QueryValueEx(sub, "LastUsedTimeStart")
+                            stop, _ = winreg.QueryValueEx(sub, "LastUsedTimeStop")
+                            if start and stop == 0:
+                                active.add(name.split("#")[-1].lower())
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+
+    scan(root)
+    return active
+
+
 def mics():
     """Changes when a microphone is plugged in or out."""
     return ctypes.windll.winmm.waveInGetNumDevs()
@@ -537,3 +567,87 @@ def pump():
 def main_size():
     """Width and height of the main monitor."""
     return user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+
+
+def top_inset():
+    return TOP
+
+
+class _GUITHREADINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD), ("hwndActive", wintypes.HWND),
+                ("hwndFocus", wintypes.HWND), ("hwndCapture", wintypes.HWND), ("hwndMenuOwner", wintypes.HWND),
+                ("hwndMoveSize", wintypes.HWND), ("hwndCaret", wintypes.HWND), ("rcCaret", wintypes.RECT)]
+
+
+def focused_rect():
+    """(left, top, right, bottom) of the focused control on Windows, or None."""
+    try:
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        tid = user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), None)
+        info = _GUITHREADINFO(cbSize=ctypes.sizeof(_GUITHREADINFO))
+        if not user32.GetGUIThreadInfo(tid, ctypes.byref(info)):
+            return None
+        target = info.hwndFocus or info.hwndCaret
+        if not target:
+            return None
+        r = wintypes.RECT()
+        if not user32.GetWindowRect(wintypes.HWND(target), ctypes.byref(r)):
+            return None
+        w, h = r.right - r.left, r.bottom - r.top
+        if w < 12 or h < 12 or w > 1800 or h > 900:
+            return None
+        return r.left, r.top, r.right, r.bottom
+    except Exception:
+        return None
+
+
+kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+kernel32.GlobalLock.restype = ctypes.c_void_p
+kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+user32.GetClipboardData.restype = wintypes.HANDLE
+user32.SetClipboardData.restype = wintypes.HANDLE
+user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+
+
+def clipboard_get():
+    """Current plain-text clipboard contents, or None if unavailable or non-text."""
+    if not user32.OpenClipboard(None):
+        return None
+    try:
+        h = user32.GetClipboardData(13)  # CF_UNICODETEXT
+        if not h:
+            return None
+        ptr = kernel32.GlobalLock(wintypes.HGLOBAL(h))
+        if not ptr:
+            return None
+        try:
+            return ctypes.wstring_at(ptr)
+        finally:
+            kernel32.GlobalUnlock(wintypes.HGLOBAL(h))
+    finally:
+        user32.CloseClipboard()
+
+
+def clipboard_set(text):
+    """Put plain text on the Windows clipboard. Returns True on success."""
+    if not user32.OpenClipboard(None):
+        return False
+    try:
+        user32.EmptyClipboard()
+        data = (str(text) + "\x00").encode("utf-16-le")
+        h = kernel32.GlobalAlloc(0x0002, len(data))  # GMEM_MOVEABLE
+        if not h:
+            return False
+        ptr = kernel32.GlobalLock(wintypes.HGLOBAL(h))
+        if not ptr:
+            return False
+        try:
+            ctypes.memmove(ptr, data, len(data))
+        finally:
+            kernel32.GlobalUnlock(wintypes.HGLOBAL(h))
+        return bool(user32.SetClipboardData(13, h))
+    finally:
+        user32.CloseClipboard()

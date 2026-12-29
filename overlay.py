@@ -11,12 +11,23 @@ import system
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATUS = os.path.join(HERE, "status.txt")
 DRAW = os.path.join(HERE, "draw.json")
+FOCUS = os.path.join(HERE, "focus.json")
 STOP = os.path.join(HERE, "STOP")
-STAYS = {"listening": 200, "working": 25, "done": 4}  # seconds without news before the orb hides
-COLORS = {"listening": ((255, 120, 90), (255, 190, 120)), "working": ((217, 119, 87), (250, 160, 200)),
-          "done": ((90, 190, 120), (170, 235, 170))}
+STAYS = {"listening": 200, "working": 25, "ask": 120, "dictating": 60, "done": 4}  # seconds without news before the orb hides
+COLORS = {
+    "listening": ((255, 120, 90), (255, 190, 120)),
+    "working": ((217, 119, 87), (250, 160, 200)),
+    "ask": ((245, 145, 35), (255, 215, 100)),
+    "dictating": ((70, 195, 220), (145, 245, 200)),
+    "done": ((90, 190, 120), (170, 235, 170)),
+}
+CARD_STYLE = {
+    "ask": ((34, 24, 14), (245, 158, 11)),
+    "dictating": ((16, 30, 34), (75, 205, 225)),
+    "done": ((24, 28, 25), (48, 164, 108)),
+}
 NAMED = {"orange": "#d97757", "red": "#e5484d", "green": "#30a46c", "blue": "#3e8ff0", "yellow": "#ffd43b",
-         "white": "#ffffff", "black": "#1c1b1a", "purple": "#8e6fd8"}
+         "cyan": "#4bc8dc", "amber": "#f59e0b", "white": "#ffffff", "black": "#1c1b1a", "purple": "#8e6fd8"}
 ORB, FRAMES, FPS = 84, 36, 24
 session = False             # a Jarvis session is on, see set_session()
 ended = threading.Event()   # Esc was pressed twice
@@ -36,6 +47,17 @@ def draw(area, items, seconds):
     with open(DRAW + ".new", "w", encoding="utf-8") as f:
         json.dump({"area": area, "items": items, "until": time.time() + seconds}, f)
     os.replace(DRAW + ".new", DRAW)
+
+
+def focus_box(rect, color="cyan", seconds=4):
+    """Draw a soft glowing border around a focused text field (left, top, right, bottom), or clear with None."""
+    try:
+        payload = {"rect": list(rect), "color": color, "until": time.time() + seconds} if rect else {"rect": None, "until": 0}
+        with open(FOCUS + ".new", "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.replace(FOCUS + ".new", FOCUS)
+    except OSError:
+        pass
 
 
 def point(x, y, label):
@@ -81,7 +103,7 @@ def shade(color):
         return ImageColor.getrgb(NAMED["orange"])
 
 
-def pill(text, size=17, fill=(28, 27, 26), widest=620, bold=False):
+def pill(text, size=17, fill=(28, 27, 26), widest=620, bold=False, border=None):
     """Text on a rounded background, wrapped."""
     from PIL import Image, ImageDraw
     f, lines = font(size, bold), [""]
@@ -96,11 +118,26 @@ def pill(text, size=17, fill=(28, 27, 26), widest=620, bold=False):
     h = step * len(lines) + round(size * 0.7)
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    d.rounded_rectangle((0, 0, w - 1, h - 1), min(h // 2, 20), (*fill, 238))
+    r = min(h // 2, 20)
+    d.rounded_rectangle((0, 0, w - 1, h - 1), r, (*fill, 240),
+                        outline=(*border, 235) if border else None, width=2 if border else 0)
     ink = (28, 27, 26) if sum(fill) > 420 else (250, 249, 245)
     for i, line in enumerate(lines):
         d.text((w // 2, round(size * 0.35) + i * step + step // 2), line, font=f, fill=ink, anchor="mm")
     return img
+
+
+def field_glow(rect, color="cyan"):
+    """Soft glowing frame around a focused input field."""
+    from PIL import Image, ImageDraw, ImageFilter
+    l, t, r, b = rect
+    pad = 10
+    w, h = max(1, (r - l) + 2 * pad), max(1, (b - t) + 2 * pad)
+    rgb = shade(color)
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    ImageDraw.Draw(img).rounded_rectangle((pad - 2, pad - 2, w - pad + 1, h - pad + 1), 10, outline=(*rgb, 230), width=3)
+    glow = img.filter(ImageFilter.GaussianBlur(4))
+    return Image.alpha_composite(glow, img), l - pad, t - pad
 
 
 def picture(area, items):
@@ -145,11 +182,11 @@ def _run():
     halo_img = Image.new("RGBA", (72, 72), (0, 0, 0, 0))
     ImageDraw.Draw(halo_img).ellipse((18, 18, 54, 54), outline=(217, 119, 87, 255), width=5)
     halo_img = Image.alpha_composite(halo_img.filter(ImageFilter.GaussianBlur(6)), halo_img)
-    orb, caption, halo, canvas = (system.Layer() for _ in range(4))
+    orb, caption, halo, canvas, field = (system.Layer() for _ in range(5))
     frames, seen, kind = {}, {}, "done"
-    for path in (STATUS, DRAW):
+    for path in (STATUS, DRAW, FOCUS):
         seen[path] = os.path.getmtime(path) if os.path.exists(path) else 0
-    hide = until = esc = n = 0
+    hide = until = focus_until = esc = n = 0
     was_down = False
 
     def news(path):
@@ -169,14 +206,16 @@ def _run():
         now = time.time()
         system.pump()
         middle = system.main_size()[0] // 2
+        top = system.top_inset() if hasattr(system, "top_inset") else system.TOP
         status = news(STATUS)
         if status:
             head, _, text = status.partition("\n")
             if head in STAYS:
                 kind, hide = head, now + STAYS[head] if text else 0
                 if text:
-                    img = pill(text if len(text) < 240 else "... " + text[-235:])
-                    caption.paint(img, middle - img.width // 2, system.TOP + ORB - 4)
+                    fill, border = CARD_STYLE.get(head, ((28, 27, 26), None))
+                    img = pill(text if len(text) < 240 else "... " + text[-235:], fill=fill, border=border)
+                    caption.paint(img, middle - img.width // 2, top + ORB - 4)
         drawing = news(DRAW)
         if drawing:
             try:
@@ -186,8 +225,20 @@ def _run():
                     canvas.paint(picture(d["area"], d["items"]), d["area"][0], d["area"][1])
             except Exception:  # a bad drawing must not take the orb down with it
                 until = 0
+        focus_msg = news(FOCUS)
+        if focus_msg:
+            try:
+                f = json.loads(focus_msg)
+                focus_until = f["until"] if f.get("rect") else 0
+                if focus_until > now:
+                    fimg, fx, fy = field_glow(f["rect"], f.get("color", "cyan"))
+                    field.paint(fimg, fx, fy)
+            except Exception:
+                focus_until = 0
         if now > until:
             canvas.hide()
+        if now > focus_until:
+            field.hide()
         live = now < hide or session
         if live:
             if now >= hide:  # nothing to say, but still on
@@ -196,7 +247,7 @@ def _run():
             if kind not in frames:
                 frames[kind] = orb_frames(COLORS[kind])
             n += 1
-            orb.paint(frames[kind][n % FRAMES], middle - ORB // 2, system.TOP)
+            orb.paint(frames[kind][n % FRAMES], middle - ORB // 2, top)
             if kind == "working":
                 x, y = system.cursor()
                 if halo.visible:
