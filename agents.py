@@ -135,6 +135,8 @@ def format_usage(parsed, now=None):
         reason = (parsed or {}).get("unavailable", "unknown")
         if reason == "api_key_mode":
             return "You're using an Anthropic API key, so there are no subscription window limits."
+        if reason == "gemini_mode":
+            return "You're using a Gemini API key, so there are no Claude subscription limits."
         if reason == "not_logged_in":
             return "Claude isn't signed in to a subscription account."
         if reason == "no_limits":
@@ -242,13 +244,34 @@ def risk_level(text):
 class Store:
     """Tracks live coding-agent sessions and pending permission prompts."""
 
-    def __init__(self, notify=None, log=lambda m: None):
+    def __init__(self, notify=None, log=lambda m: None, speak=None):
         self.lock = threading.RLock()
         self.sessions = {}   # agent_id -> dict
         self.pending = {}    # request_id -> dict(event, decision, ...)
         self.order = []      # request_ids in arrival order
         self.notify = notify or overlay.show
         self.log = log
+        self._speak_fn = speak
+
+    def _maybe_speak(self, level, text):
+        """Optional spoken readback ('ask' speaks permissions/errors; 'all' also speaks completions)."""
+        mode = str(settings.get("agent_speak") or "off").lower()
+        if mode in ("false", "off", "0", "none", ""):
+            return
+        if mode == "ask" and level != "ask":
+            return
+        if self._speak_fn is not None:
+            self._speak_fn(text)
+            return
+        def _go():
+            try:
+                import callcheck, pc
+                if callcheck.is_call_active():
+                    return
+                pc.say(text)
+            except Exception as e:
+                self.log(f"agent speak failed: {type(e).__name__} {e}")
+        threading.Thread(target=_go, daemon=True).start()
 
     def _auto_allowed(self, tool_name, preview, risk):
         if risk == "high":
@@ -324,10 +347,12 @@ class Store:
                     card["status"] = "failed"
                     card["detail"] = err["spoken"]
                     self.notify("ask", f"{source} · {project}: {err['spoken']}")
+                    self._maybe_speak("ask", f"{source} in {project} stopped. {err['spoken']}")
                 else:
                     card["status"] = "done"
                     card["detail"] = "Finished"
                     self.notify("done", f"{source} · {project} finished")
+                    self._maybe_speak("done", f"{source} in {project} finished.")
             elif event_name == "Notification":
                 msg = str(evt.get("message") or "").strip()
                 if msg:
@@ -363,6 +388,8 @@ class Store:
                 "status": "waiting", "detail": preview, "updated": time.time(),
             }
         self._refresh_overlay()
+        prefix = "High risk. " if risk == "high" else ""
+        self._maybe_speak("ask", f"{prefix}{source} in {project} wants to run {tool_name}.")
         self.log(f"agent bridge: permission requested [{risk}] {source} ({project}): {preview}")
 
         gate["event"].wait(timeout)

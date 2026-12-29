@@ -4,10 +4,10 @@
 
 Talk to your computer — Claude controls the screen, dictates into any app, checks your usage, and lets you approve or deny **Claude Code, Codex, and Cursor** permission prompts completely hands-free.
 
-- **Works with your Claude subscription OR an Anthropic API key** (no Claude Code required in API key mode; no API burn in subscription mode).
+- **Works with Claude subscription, Anthropic API key, OR Google Gemini API key** (free tier friendly; Gemini unlocks native MP4 video & multi-frame screen watching).
 - **100% local speech** — wake word (Moonshine), speech recognition (Parakeet v3), and voice (Supertonic-3) all run on your device, with optional ElevenLabs cloud voices.
-- **Hands-free coding-agent bridge** — pending Claude Code / Codex / Cursor permission prompts appear as amber HUD cards; say *"allow"*, *"deny"*, or *"agent status"* without switching windows.
-- **Built-in safety** — blocks typing into terminals and anti-cheat games, reads buttons with OCR and asks before clicking Send/Delete/Buy, and stops immediately on double-Esc or *"stop"*.
+- **Hands-free coding-agent bridge** — pending Claude Code / Codex / Cursor permission prompts appear as amber HUD cards (with optional spoken readback); say *"allow"*, *"deny"*, or *"agent status"* without switching windows.
+- **Built-in safety** — blocks typing into terminals and anti-cheat games, reads buttons with OCR and asks before clicking Send/Delete/Buy, custom dictation dictionary/snippets, and stops immediately on double-Esc or *"stop"*.
 
 > **Watch the 30-second demo:** download `demo.mp4` from the [v1.0.0 Release](https://github.com/GalaxyGamingFR/talkdive/releases/tag/v1.0.0).
 
@@ -48,17 +48,18 @@ Say **"Hey Jarvis"** (or **"Yo Jarvis"**) to start a session — follow-ups need
 
 ---
 
-## Claude Subscription vs. Anthropic API Key
+## AI Backends: Claude Subscription vs. Anthropic API vs. Gemini API
 
-Talkdive supports both — choose during install or in `settings.json` / `.env`:
+Talkdive supports all three — pick during `install.py` or configure in `settings.json` / `.env`:
 
-1. **Claude Subscription (default when Claude Code is signed in):**
-   - Install [Claude Code](https://claude.ai/code) and run `claude auth login`.
-   - Talkdive keeps a warm local `claude -p` process running on your Pro/Max subscription (Haiku for quick commands, Sonnet for complex ones).
-2. **Anthropic API Key (works without Claude Code installed):**
-   - Add `ANTHROPIC_API_KEY=sk-ant-...` to `.env` (or set `"auth_mode": "api_key"` in `settings.json`).
-   - Uses Talkdive's built-in streaming Anthropic Messages API client (`api_brain.py`) with prompt caching and vision.
-   - Optional: set `ANTHROPIC_BASE_URL` for Anthropic-compatible proxies/gateways, and `"api_model"` / `"api_quick_model"` in `settings.json`.
+| Backend | Best for | Setup | Live Watching (`watch` / `watch_live`) |
+| --- | --- | --- | --- |
+| **Claude Subscription** (`claude -p`) | Zero API cost on Pro/Max, strongest complex desktop reasoning, zero-token usage check | Install [Claude Code](https://claude.ai/code) + `claude auth login` | Tiled JPEG filmstrips (`reel.strip`) |
+| **Anthropic API Key** (`api_brain.py`) | Pay-as-you-go without installing Claude Code; supports custom `ANTHROPIC_BASE_URL` | `ANTHROPIC_API_KEY=sk-ant-...` in `.env` | Tiled JPEG filmstrips + prompt caching |
+| **Google Gemini API Key** (`api_brain.py`) | **Free tier** / ultra-fast Flash vision & **native video understanding** | `GEMINI_API_KEY=...` in `.env` (from [AI Studio](https://aistudio.google.com)) | **Native MP4 video** (when `ffmpeg` is installed) or sharper individual frames |
+
+**What improves with Gemini?**
+Claude only accepts static images, so Talkdive stitches moving screens into a grid of small thumbnails. Gemini natively understands **video (`video/mp4`)** and multi-frame sequences — so fast animations, scrolling feeds, progress bars, and video playback are noticeably sharper and cheaper to watch with `watch` / `watch_live`.
 
 For optional **ElevenLabs** cloud voices, add `ELEVENLABS_API_KEY=...` to `.env`. Without it, local **Supertonic-3** speaks offline for free.
 
@@ -77,6 +78,7 @@ venv/bin/python agents.py uninstall   # cleanly removes only Talkdive's entries
 *(On Windows, use `venv\Scripts\python.exe`.)*
 
 - Only fires on real permission prompts (`PermissionRequest`) and clears automatically if you answer in the terminal instead.
+- Set `"agent_speak": "ask"` (or `"all"`) in `settings.json` for optional spoken readback when an agent is blocked waiting on you — automatically silenced during active voice/video calls.
 - Destructive commands (`rm -rf`, `sudo`, `git push --force`, `del /f`, etc.) are tagged `HIGH RISK` and never auto-approved.
 - Always **fails open** — if Talkdive isn't running, hooks exit 0 immediately so your coding agents never hang.
 
@@ -86,7 +88,7 @@ venv/bin/python agents.py uninstall   # cleanly removes only Talkdive's entries
 
 - **Discord push-to-mute:** Bind `F24` (Windows) or `F20` (Mac) to push-to-mute in Discord so friends don't hear you talking to Jarvis. During an active call or webcam session (`callcheck.py`), Talkdive takes one request and unmutes immediately after.
 - **T3 Code dictation & agent threads:** Say *"Hey Claude"* / *"Bye Claude"* to dictate into T3 Code, or ask Jarvis to start/message T3 Code threads. On Windows, compile the optional mute helper with `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:winexe DictationMute.cs`.
-- **Personal context:** Copy `settings.example.json` to `settings.json` for custom app aliases, voices, or models, and add a `JARVIS.local.md` for your name, projects, and vocabulary.
+- **Personal context & custom dictionary:** Copy `settings.example.json` to `settings.json` for custom app aliases, voices, models, and a `"dictionary"` map (e.g. `{"pie test": "pytest"}`) that auto-corrects jargon or expands snippets during dictation. Add `JARVIS.local.md` for your name, projects, and vocabulary.
 
 ---
 
@@ -97,7 +99,7 @@ venv/bin/python agents.py uninstall   # cleanly removes only Talkdive's entries
 | `install.py`, `install.ps1`, `install.sh` | One-command setup wizard, model downloader, and `--check` health doctor |
 | `HeyClaude.py` | Always-on local wake-word listener and mic/Bluetooth router |
 | `Jarvis.py` | Live session loop, Parakeet v3 ASR, early execution, warm Claude session |
-| `api_brain.py` | Pure-stdlib streaming Anthropic Messages API backend (for API key mode) |
+| `api_brain.py` | Pure-stdlib streaming Anthropic Messages API & Google Gemini API backends (with native video for Gemini) |
 | `orders.py` | Instant local commands that need no AI ("scroll down", "next tab", "click Settings") |
 | `lines.py` | Parses streamed action lines (`> click ...`) while Claude is still writing |
 | `tools.py` | Safe PC actions, OCR button checks (`ASK`), anti-cheat & terminal guards, MCP server |

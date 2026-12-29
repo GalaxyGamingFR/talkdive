@@ -283,6 +283,7 @@ def watch(seconds):
 
 
 live, live_began, live_last = None, 0.0, 0.0
+native_video = False  # True when using a native-video backend (e.g. Gemini)
 
 
 def watch_live(seconds=2, monitor=None):
@@ -317,7 +318,10 @@ def watch_live(seconds=2, monitor=None):
         return [{"type": "text", "text": "Nothing moved for 45 s. Call again to go on watching."}], False
     new = live.since(max(live_last, moved - 0.3))
     live_last = new[-1][0]
-    return [{"type": "text", "text": f"Live video, {new[0][0] - live_began:.1f} to {live_last - live_began:.1f} s, frames in reading "
+    span = f"Live video, {new[0][0] - live_began:.1f} to {live_last - live_began:.1f} s"
+    if native_video:
+        return reel.video_parts(new, live_began, span, native_video=True), False
+    return [{"type": "text", "text": f"{span}, frames in reading "
              "order (don't aim clicks with this):"}, picture(reel.strip(new, live_began))], False
 
 
@@ -352,7 +356,7 @@ class Work:
         self.notes.append(f"Step '{what}' failed, later steps were skipped: {why}")
         self.error = True
 
-    def report(self):
+    def report(self, use_native_video=None):
         """What happened and how the screen looks now, as content for Claude. The next steps are aimed at this picture."""
         global aim
         if self.last not in (None, "see", "monitor", "windows", "wait", "wait_still", "watch", "wait_text", "wait_change"):
@@ -365,8 +369,12 @@ class Work:
         notes = [*self.notes, f"Front window: {front}. Screenshot {img.width}x{img.height}{which}."]
         content = []
         if self.frames:
-            content = [{"type": "text", "text": "What happened, in reading order (don't aim clicks with this):"},
-                       picture(reel.strip(self.frames, self.frames[0][0]))]
+            nv = native_video if use_native_video is None else use_native_video
+            if nv:
+                content = reel.video_parts(self.frames, self.frames[0][0], "What happened", native_video=True)
+            else:
+                content = [{"type": "text", "text": "What happened, in reading order (don't aim clicks with this):"},
+                           picture(reel.strip(self.frames, self.frames[0][0]))]
         return content + [{"type": "text", "text": "\n".join(notes)}, picture(img)]
 
 

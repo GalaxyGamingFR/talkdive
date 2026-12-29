@@ -214,18 +214,27 @@ def doctor(root=HERE):
         ok = ok and present
 
     mode = str(settings.get("auth_mode") or "auto").lower()
-    api_key = settings.anthropic_api_key(include_environ=True)
+    ak = settings.anthropic_api_key(include_environ=True)
+    gk = settings.gemini_api_key(include_environ=True)
     claude_bin = find_claude_cli()
-    if mode == "api_key" or (mode == "auto" and settings.anthropic_api_key(include_environ=False)):
-        has_k = bool(api_key)
+    if mode in ("api_key", "anthropic") or (mode == "auto" and settings.anthropic_api_key(include_environ=False)):
+        has_k = bool(ak)
         _say(f"  [{'ok' if has_k else '!!'}] Auth: Anthropic API key ({'configured' if has_k else 'MISSING'})")
+        ok = ok and has_k
+    elif mode == "gemini" or (mode == "auto" and settings.gemini_api_key(include_environ=False)):
+        has_k = bool(gk)
+        ff = bool(shutil.which("ffmpeg"))
+        _say(f"  [{'ok' if has_k else '!!'}] Auth: Google Gemini API ({'configured' if has_k else 'MISSING'})")
+        _say(f"  [ok] Gemini video mode: {'native MP4 via ffmpeg' if ff else 'multi-frame JPEG (install ffmpeg for native MP4)'}")
         ok = ok and has_k
     elif claude_bin:
         _say(f"  [ok] Auth: Claude Code subscription ({claude_bin})")
-    elif api_key:
+    elif ak:
         _say("  [ok] Auth: Anthropic API key (from environment)")
+    elif gk:
+        _say("  [ok] Auth: Google Gemini API key (from environment)")
     else:
-        _say("  [!!] Auth: Neither Claude Code CLI nor ANTHROPIC_API_KEY found")
+        _say("  [!!] Auth: Neither Claude Code CLI, ANTHROPIC_API_KEY, nor GEMINI_API_KEY found")
         ok = False
 
     el = settings.secret("ELEVENLABS_API_KEY", "elevenlabs_api_key", include_environ=True)
@@ -245,19 +254,19 @@ def doctor(root=HERE):
 
 
 def configure_interactive():
-    _say("\n[2/4] Claude backend")
+    _say("\n[2/4] AI backend")
     claude_bin = find_claude_cli()
     if claude_bin:
         _say(f"  Detected Claude Code CLI at: {claude_bin}")
     _say("  1) Claude subscription via Claude Code CLI (no API costs)")
-    _say("  2) Anthropic API key (works with or without Claude Code installed)")
-    default_choice = "1" if claude_bin else "2"
-    choice = _ask("Choose backend (1 or 2)", default_choice)
+    _say("  2) Anthropic API key (no Claude Code required)")
+    _say("  3) Google Gemini API key (free tier available + native MP4 video watching)")
+    default_choice = "1" if claude_bin else "3"
+    choice = _ask("Choose backend (1, 2, or 3)", default_choice)
 
     patch = {}
     if choice == "2":
         patch["auth_mode"] = "api_key"
-        existing = None
         sys.path.insert(0, HERE)
         import settings
         existing = settings.secret("ANTHROPIC_API_KEY", "anthropic_api_key", include_environ=True)
@@ -269,6 +278,18 @@ def configure_interactive():
         base = _ask("Custom Anthropic base URL (leave blank for https://api.anthropic.com)", "")
         if base:
             patch["anthropic_base_url"] = base
+    elif choice == "3":
+        patch["auth_mode"] = "gemini"
+        sys.path.insert(0, HERE)
+        import settings
+        existing = settings.secret("GEMINI_API_KEY", "gemini_api_key", include_environ=True)
+        hint = "keep existing" if existing else ""
+        key = _ask("Enter your GEMINI_API_KEY (from aistudio.google.com)", hint)
+        if key and key != "keep existing":
+            set_env_var("GEMINI_API_KEY", key)
+            _say("  Saved GEMINI_API_KEY to .env")
+        if not shutil.which("ffmpeg"):
+            _say("  Tip: install ffmpeg for native MP4 video clips in watch/watch_live (multi-frame works without it).")
     else:
         patch["auth_mode"] = "subscription"
         if not claude_bin:
@@ -312,9 +333,10 @@ def main():
     p.add_argument("--check", action="store_true", help="Run health check without changing anything")
     p.add_argument("--models-only", action="store_true", help="Download speech models and exit")
     p.add_argument("--non-interactive", action="store_true", help="Run without interactive prompts")
-    p.add_argument("--auth", choices=("auto", "subscription", "api_key"), default=None)
+    p.add_argument("--auth", choices=("auto", "subscription", "api_key", "gemini"), default=None)
     p.add_argument("--anthropic-key", default=None)
     p.add_argument("--anthropic-base-url", default=None)
+    p.add_argument("--gemini-key", default=None)
     p.add_argument("--elevenlabs-key", default=None)
     p.add_argument("--hooks", action="store_true", help="Install coding-agent hooks")
     args = p.parse_args()
@@ -335,6 +357,9 @@ def main():
             patch.setdefault("auth_mode", "api_key")
         if args.anthropic_base_url:
             patch["anthropic_base_url"] = args.anthropic_base_url
+        if args.gemini_key:
+            set_env_var("GEMINI_API_KEY", args.gemini_key)
+            patch.setdefault("auth_mode", "gemini")
         if args.elevenlabs_key:
             set_env_var("ELEVENLABS_API_KEY", args.elevenlabs_key)
         if patch:

@@ -22,6 +22,8 @@ MODEL, EFFORT = settings.get("model") or "claude-sonnet-5-6", "low"
 QUICK = settings.get("quick_model") or "claude-haiku-5-5"  # answers in half the time, for requests that are simple(); it hands over what it can't do
 API_MODEL = settings.get("api_model") or "claude-sonnet-4-6"
 API_QUICK = settings.get("api_quick_model") or "claude-haiku-4-5"
+GEMINI_MODEL = settings.get("gemini_model") or "gemini-2.5-flash"
+GEMINI_QUICK = settings.get("gemini_quick_model") or "gemini-2.5-flash-lite"
 MEMORY = 3600          # a session this recently used is continued, so "it" and "that" still make sense
 RATE = 16000
 sound = system.beep
@@ -308,21 +310,36 @@ class Brain:
         self.model, self.ids = None, set()
         self.question = 0.0    # when it last asked the user something, 0 if it said something else since
         self.reel, self.live = None, False
-        self.api = None        # api_brain.DirectSession when using an Anthropic API key directly
+        self.api = None        # DirectSession (Anthropic) or GeminiSession (Google)
+        self.backend = "claude_cli"
         self._controls = {}    # request_id -> (Event, [response])
         self.lock, self.state, self.hands = threading.Lock(), threading.RLock(), threading.Lock()
 
-    def _resolve_api_key(self):
-        """Return an Anthropic API key if Talkdive should run directly on the Messages API."""
+    def _resolve_backend(self):
+        """Return (kind, api_key): ('anthropic', key), ('gemini', key), or ('claude_cli', None)."""
         mode = str(settings.get("auth_mode") or "auto").lower()
         if mode == "subscription":
-            return None
-        key = settings.anthropic_api_key(include_environ=(mode == "api_key"))
-        if key:
-            return key
-        if mode == "auto" and (not CLAUDE or not os.path.exists(CLAUDE)):
-            return settings.anthropic_api_key(include_environ=True)
-        return None
+            return "claude_cli", None
+        if mode in ("api_key", "anthropic"):
+            return "anthropic", settings.anthropic_api_key(include_environ=True)
+        if mode == "gemini":
+            return "gemini", settings.gemini_api_key(include_environ=True)
+        # Auto mode: explicit keys in settings.json / .env take priority; else Claude CLI if present; else env keys.
+        ak = settings.anthropic_api_key(include_environ=False)
+        if ak:
+            return "anthropic", ak
+        gk = settings.gemini_api_key(include_environ=False)
+        if gk:
+            return "gemini", gk
+        if CLAUDE and os.path.exists(CLAUDE):
+            return "claude_cli", None
+        ak_env = settings.anthropic_api_key(include_environ=True)
+        if ak_env:
+            return "anthropic", ak_env
+        gk_env = settings.gemini_api_key(include_environ=True)
+        if gk_env:
+            return "gemini", gk_env
+        return "claude_cli", None
 
     @property
     def held(self):
@@ -332,9 +349,11 @@ class Brain:
     def warm(self):
         """Start the session if needed. Called as soon as "hey Jarvis" is heard."""
         with self.lock:
-            api_key = self._resolve_api_key()
-            if api_key:
-                if self.api is None:
+            kind, api_key = self._resolve_backend()
+            self.backend = kind
+            tools.native_video = (kind == "gemini")
+            if kind == "anthropic" and api_key:
+                if not isinstance(self.api, api_brain.DirectSession):
                     self.api = api_brain.DirectSession(
                         api_key,
                         base_url=settings.anthropic_base_url(),
@@ -343,6 +362,17 @@ class Brain:
                     )
                     self.model = API_MODEL
                     self.log("hey Jarvis: using Anthropic Messages API key")
+                return
+            if kind == "gemini" and api_key:
+                if not isinstance(self.api, api_brain.GeminiSession):
+                    self.api = api_brain.GeminiSession(
+                        api_key,
+                        base_url=settings.gemini_base_url(),
+                        system_prompt=settings.prompt,
+                        log=self.log,
+                    )
+                    self.model = GEMINI_MODEL
+                    self.log("hey Jarvis: using Google Gemini API (native video enabled)")
                 return
             if self.proc and self.proc.poll() is None:
                 return
@@ -401,14 +431,19 @@ class Brain:
 
     def usage(self):
         """Query Claude subscription limits without spending tokens."""
-        if self._resolve_api_key():
+        kind, api_key = self._resolve_backend()
+        if kind == "anthropic" and api_key:
             return {"unavailable": "api_key_mode"}
+        if kind == "gemini" and api_key:
+            return {"unavailable": "gemini_mode"}
         resp = self.ask_control(timeout=8, subtype="get_usage")
         if isinstance(resp, dict):
             return agents.parse_claude_usage(resp)
         return agents.probe_claude_usage(CLAUDE, ACCOUNT)
 
     def _model_for(self, fast=False):
+        if isinstance(self.api, api_brain.GeminiSession):
+            return GEMINI_QUICK if fast else GEMINI_MODEL
         if self.api is not None:
             return API_QUICK if fast else API_MODEL
         return QUICK if fast else MODEL
@@ -534,11 +569,13 @@ class Brain:
         return out
 
     def just_now(self):
-        """A filmstrip of the last seconds if the screen was moving, so that "what just happened?" can be answered."""
+        """Recent screen movement: native MP4 / multi-frame for Gemini, or a filmstrip for Claude."""
         now = time.time()
         frames = self.reel.since(now - 8) if self.reel else []
         if reel.moves(frames) < max(4, len(frames) // 5):
             return []
+        if isinstance(self.api, api_brain.GeminiSession):
+            return reel.video_parts(frames, now, "[The last seconds on the screen. 0 is now.]", native_video=True)
         return [{"type": "text", "text": "[The last seconds on the screen, as a filmstrip in reading order. 0 is now.]"},
                 {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": pc.jpeg(reel.strip(frames, now))}}]
 

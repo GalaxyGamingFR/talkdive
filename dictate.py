@@ -5,8 +5,8 @@ pastes via a clipboard transaction (restoring the user's original clipboard afte
 falls back to keeping the text on the clipboard plus local history if the window changed or
 insertion could not be confirmed.
 """
-import json, os, sys, time
-import overlay, pc, system, tools
+import json, os, re, sys, time
+import overlay, pc, settings, system, tools
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HISTORY_FILE = os.path.join(HERE, "dictations.jsonl")
@@ -47,12 +47,26 @@ class History:
         return rows[-1] if rows else None
 
 
-def insert(text, target=None, history=None, delay=0.18):
+def apply_dictionary(text, mapping=None):
+    """Apply custom word/snippet replacements from settings.json (`dictionary`) before pasting."""
+    rules = settings.get("dictionary") if mapping is None else mapping
+    if not isinstance(rules, dict) or not rules:
+        return text
+    out = text
+    for spoken, replacement in sorted(rules.items(), key=lambda kv: -len(str(kv[0]))):
+        src = str(spoken or "").strip()
+        if not src:
+            continue
+        out = re.sub(rf"(?i)\b{re.escape(src)}\b", lambda _, r=str(replacement): r, out)
+    return out
+
+
+def insert(text, target=None, history=None, delay=0.18, dictionary=None):
     """Paste `text` into the focused app while preserving the user's clipboard and window lock.
 
     Returns {"inserted": bool, "kept_in_clipboard": bool, "app": str, "reason": str}.
     """
-    text = str(text or "").strip()
+    text = apply_dictionary(str(text or "").strip(), dictionary)
     if not text:
         return {"inserted": False, "kept_in_clipboard": False, "app": "", "reason": "empty"}
     hist = history or History()

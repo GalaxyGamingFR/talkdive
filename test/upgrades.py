@@ -358,4 +358,88 @@ assert cfg["auth_mode"] == "api_key"
 cfg2 = install.update_settings({"anthropic_base_url": "https://example.com"}, set_f)
 assert cfg2["auth_mode"] == "api_key" and cfg2["anthropic_base_url"] == "https://example.com"
 assert "api key" in agents.format_usage({"unavailable": "api_key_mode"}).lower()
+assert "gemini" in agents.format_usage({"unavailable": "gemini_mode"}).lower()
 print("api backend and installer helpers: ok")
+
+
+# 10. Gemini streaming backend (native video payload, function calls), reel video parts, dictionary, spoken readback
+from PIL import Image
+import numpy as np
+import reel
+
+assert dictate.apply_dictionary("Run pie test on talk dive now", {"talk dive": "Talkdive", "pie test": "pytest"}) == "Run pytest on Talkdive now"
+
+fake_frames = [
+    (10.0, Image.new("RGB", (160, 120), (30, 40, 50)), np.zeros((60, 80), "i2")),
+    (10.5, Image.new("RGB", (160, 120), (60, 80, 100)), np.ones((60, 80), "i2") * 40),
+]
+vparts = reel.video_parts(fake_frames, 10.0, "What happened", native_video=True)
+assert vparts and vparts[1]["type"] in ("video", "image"), vparts
+jpegs = reel.frame_jpegs(fake_frames, 10.0)
+assert len(jpegs) == 2
+
+gemini_reqs = []
+
+class _FakeGeminiHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode())
+        gemini_reqs.append((self.path, self.headers.get("x-goog-api-key"), body))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        if len(gemini_reqs) == 1:
+            chunk = 'data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"briefing","args":{}}}]}}]}\n\n'
+        else:
+            chunk = 'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"> see\\nVideo looks sharp!"}]}}]}\n\n'
+        self.wfile.write(chunk.encode())
+        self.wfile.flush()
+
+gem_srv = _FakeAnthropicServer(("127.0.0.1", 0), _FakeGeminiHandler)
+threading.Thread(target=gem_srv.serve_forever, daemon=True).start()
+try:
+    gurl = f"http://127.0.0.1:{gem_srv.server_address[1]}"
+    gs = api_brain.GeminiSession("gem-key-999", base_url=gurl, system_prompt="Be brief.")
+    gturn = Jarvis.Turn("watch video")
+    orig_brief = tools.CALLS["briefing"]
+    tools.CALLS["briefing"] = lambda: "All clear."
+    orig_allowed = tools.allowed
+    tools.allowed = lambda: True
+    try:
+        gs.stream_turn(gturn, vparts + [{"type": "text", "text": "watch video"}], "gemini-2.5-flash")
+    finally:
+        tools.CALLS["briefing"] = orig_brief
+        tools.allowed = orig_allowed
+
+    ggot = []
+    while not gturn.items.empty():
+        ggot.append(gturn.items.get_nowait())
+    assert len(gemini_reqs) == 2
+    assert ":streamGenerateContent?alt=sse" in gemini_reqs[0][0]
+    assert gemini_reqs[0][1] == "gem-key-999"
+    first_parts = gemini_reqs[0][2]["contents"][0]["parts"]
+    assert any("inline_data" in p for p in first_parts), first_parts
+    assert any(k == "tool" and v == "briefing" for k, v in ggot), ggot
+    assert any(k == "line" and "Video looks sharp!" in v for k, v in ggot), ggot
+    assert ggot[-1][0] == "end" and not ggot[-1][1]["is_error"], ggot
+finally:
+    gem_srv.shutdown()
+    gem_srv.server_close()
+
+# Verify optional agent spoken readback
+spoken_log = []
+old_speak = agents.settings._own.get("agent_speak")
+agents.settings._own["agent_speak"] = "ask"
+try:
+    st_sp = agents.Store(notify=lambda *_: None, speak=spoken_log.append)
+    st_sp.on_event({"source": "claude", "agent_id": "c:1", "project": "demo", "event": "Stop"})
+    assert not spoken_log, "ask mode must stay quiet on normal Stop"
+    st_sp.on_event({"source": "claude", "agent_id": "c:1", "project": "demo", "event": "Stop", "reason": "429 quota"})
+    assert len(spoken_log) == 1 and "demo" in spoken_log[0], spoken_log
+finally:
+    if old_speak is None:
+        agents.settings._own.pop("agent_speak", None)
+    else:
+        agents.settings._own["agent_speak"] = old_speak
+print("gemini backend, native video, dictionary and spoken readback: ok")

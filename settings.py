@@ -60,20 +60,36 @@ def secret(env_name, setting_key=None, env_path=None, include_environ=True):
 def anthropic_api_key(include_environ=None):
     """Return configured Anthropic API key, respecting auth_mode.
 
-    In 'subscription' mode returns None.
-    In 'api_key' mode checks settings.json, .env, and process environment.
+    In 'subscription' or 'gemini' mode returns None.
+    In 'api_key'/'anthropic' mode checks settings.json, .env, and process environment.
     In 'auto' (default) checks settings.json and .env (and process env only if include_environ=True).
     """
     mode = str(_own.get("auth_mode") or "auto").lower()
-    if mode == "subscription":
+    if mode in ("subscription", "gemini"):
         return None
-    check_env = (mode == "api_key") if include_environ is None else include_environ
+    check_env = (mode in ("api_key", "anthropic")) if include_environ is None else include_environ
     return secret("ANTHROPIC_API_KEY", "anthropic_api_key", include_environ=check_env)
 
 
 def anthropic_base_url():
     """Optional custom Anthropic-compatible API base URL."""
     return secret("ANTHROPIC_BASE_URL", "anthropic_base_url", include_environ=True)
+
+
+def gemini_api_key(include_environ=None):
+    """Return configured Google Gemini API key, respecting auth_mode."""
+    mode = str(_own.get("auth_mode") or "auto").lower()
+    if mode in ("subscription", "api_key", "anthropic"):
+        return None
+    check_env = (mode == "gemini") if include_environ is None else include_environ
+    return secret("GEMINI_API_KEY", "gemini_api_key", include_environ=check_env) or (
+        secret("GOOGLE_API_KEY", None, include_environ=check_env)
+    )
+
+
+def gemini_base_url():
+    """Optional custom Gemini API base URL."""
+    return secret("GEMINI_BASE_URL", "gemini_base_url", include_environ=True)
 
 
 def prompt():

@@ -1,14 +1,15 @@
-"""Direct Anthropic Messages API streaming backend for Jarvis.
+"""Direct Anthropic Messages API and Google Gemini API streaming backends for Jarvis.
 
-Used when an Anthropic API key is configured (via settings.json, .env, or ANTHROPIC_API_KEY)
-so Talkdive works without requiring Claude Code CLI to be installed or signed in.
-Zero extra dependencies: pure Python stdlib HTTPS + Server-Sent Events.
+Used when ANTHROPIC_API_KEY or GEMINI_API_KEY is configured (via settings.json, .env, or env)
+so Talkdive works without requiring Claude Code CLI. Gemini mode also supports native MP4 video
+and multi-frame screen watching. Zero extra dependencies: pure Python stdlib HTTPS + SSE.
 """
 import http.client, json, os, threading, time
 from urllib.parse import urlsplit
 import lines, pc, settings, tools
 
 DEFAULT_BASE_URL = "https://api.anthropic.com"
+DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com"
 API_VERSION = "2023-06-01"
 MAX_TOKENS = 2048
 MAX_HISTORY = 24  # messages kept in memory across follow-up turns
@@ -252,3 +253,236 @@ class DirectSession:
 
         ordered = [blocks[i] for i in sorted(blocks)]
         return ordered, tool_uses
+
+
+# ---- Google Gemini streaming backend (with native MP4 video + multi-frame vision)
+
+def _clean_gemini_schema(schema):
+    """Strip JSON Schema fields Gemini's function-declaration schema does not accept."""
+    if not isinstance(schema, dict):
+        return schema
+    allowed = ("type", "description", "enum", "required", "items", "properties")
+    out = {}
+    for k in allowed:
+        if k not in schema:
+            continue
+        v = schema[k]
+        if k == "properties" and isinstance(v, dict):
+            out[k] = {pk: _clean_gemini_schema(pv) for pk, pv in v.items()}
+        elif k == "items" and isinstance(v, dict):
+            out[k] = _clean_gemini_schema(v)
+        else:
+            out[k] = v
+    return out
+
+
+def _gemini_tools():
+    decls = []
+    for t in tools.TOOLS:
+        decl = {"name": t["name"], "description": t["description"]}
+        schema = _clean_gemini_schema(t.get("inputSchema") or {})
+        if schema.get("properties"):
+            decl["parameters"] = schema
+        decls.append(decl)
+    return [{"functionDeclarations": decls}]
+
+
+def _to_gemini_parts(content):
+    """Convert Talkdive/Anthropic-style content list into Gemini `parts` (text, images, native MP4 video)."""
+    if isinstance(content, str):
+        return [{"text": content}]
+    parts = []
+    for item in content:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("type")
+        if kind == "text":
+            if item.get("text"):
+                parts.append({"text": str(item["text"])})
+        elif kind in ("image", "video"):
+            src = item.get("source") or {}
+            data = src.get("data") or item.get("data")
+            mime = src.get("media_type") or item.get("mimeType") or ("video/mp4" if kind == "video" else "image/jpeg")
+            if data:
+                parts.append({"inline_data": {"mime_type": mime, "data": data}})
+    return parts or [{"text": ""}]
+
+
+def _strip_old_gemini_media(contents, keep_last=2):
+    """Replace inline images/videos in older turns with a short placeholder to keep requests fast and cheap."""
+    media_turns = [i for i, c in enumerate(contents) if c.get("role") == "user"
+                   and any("inline_data" in p for p in c.get("parts") or [])]
+    drop = set(media_turns[:-keep_last]) if len(media_turns) > keep_last else set()
+    cleaned = []
+    for i, c in enumerate(contents):
+        if i not in drop:
+            cleaned.append(c)
+            continue
+        parts = [p if "inline_data" not in p else {"text": "[earlier screen media omitted]"} for p in c["parts"]]
+        cleaned.append({**c, "parts": parts})
+    return cleaned
+
+
+class GeminiSession:
+    """Streaming Google Gemini session with native video/vision support and the same turn.items protocol."""
+
+    native_video = True
+
+    def __init__(self, api_key, base_url=None, system_prompt=None, log=lambda m: None):
+        self.api_key = api_key
+        self.base_url = (base_url or DEFAULT_GEMINI_BASE_URL).rstrip("/")
+        self.system_prompt = system_prompt
+        self.log = log
+        self.messages = []  # list of Gemini Content dicts {"role": "user"|"model", "parts": [...]}
+        self.lock = threading.Lock()
+        self._conn = None
+        self._aborted = threading.Event()
+
+    def abort(self):
+        self._aborted.set()
+        conn = self._conn
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _open(self, model, payload, timeout=60):
+        parts = urlsplit(self.base_url)
+        scheme = parts.scheme or "https"
+        host = parts.hostname or "generativelanguage.googleapis.com"
+        port = parts.port or (443 if scheme == "https" else 80)
+        base_path = parts.path.rstrip("/")
+        path = f"{base_path}/v1beta/models/{model}:streamGenerateContent?alt=sse"
+        cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+        conn = cls(host, port, timeout=timeout)
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": self.api_key,
+        }
+        body = json.dumps(payload).encode("utf-8")
+        conn.request("POST", path, body=body, headers=headers)
+        return conn, conn.getresponse()
+
+    def stream_turn(self, turn, content, model, on_error=None):
+        """Send user content (text, screenshots, native MP4 videos) and stream into turn.items."""
+        self._aborted.clear()
+        with self.lock:
+            self.messages.append({"role": "user", "parts": _to_gemini_parts(content)})
+            if len(self.messages) > MAX_HISTORY:
+                self.messages = self.messages[-MAX_HISTORY:]
+
+        try:
+            self._run_loop(turn, model)
+        except Exception as e:
+            if turn.dead or self._aborted.is_set():
+                return
+            self.log(f"gemini error: {type(e).__name__} {e}")
+            turn.ended = True
+            turn.items.put(("end", {"is_error": True, "result": str(e)}))
+
+    def _run_loop(self, turn, model):
+        system_text = self.system_prompt() if callable(self.system_prompt) else (self.system_prompt or settings.prompt())
+        for _ in range(12):
+            if turn.dead or self._aborted.is_set():
+                return
+            with self.lock:
+                contents = _strip_old_gemini_media(list(self.messages))
+            payload = {
+                "systemInstruction": {"parts": [{"text": system_text}]},
+                "contents": contents,
+                "tools": _gemini_tools(),
+                "generationConfig": {"maxOutputTokens": MAX_TOKENS},
+            }
+            conn, resp = self._open(model, payload)
+            self._conn = conn
+            try:
+                if resp.status != 200:
+                    err_body = resp.read(800).decode("utf-8", "replace")
+                    raise RuntimeError(f"HTTP {resp.status}: {err_body}")
+                model_parts, fn_calls = self._consume_sse(resp, turn)
+            finally:
+                self._conn = None
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+            if turn.dead or self._aborted.is_set():
+                return
+
+            if model_parts:
+                with self.lock:
+                    self.messages.append({"role": "model", "parts": model_parts})
+
+            if not fn_calls:
+                turn.ended = True
+                turn.items.put(("end", {"is_error": False, "result": ""}))
+                return
+
+            response_parts = []
+            extra_media = []
+            for fc in fn_calls:
+                turn.in_tool = True
+                turn.items.put(("tool", fc["name"]))
+                res = tools.call(fc["name"], fc["args"])
+                turn.in_tool = False
+                texts = []
+                for part in res["content"]:
+                    if part.get("type") == "text":
+                        texts.append(part.get("text", ""))
+                    elif part.get("type") in ("image", "video"):
+                        extra_media.extend(_to_gemini_parts([part]))
+                response_parts.append({
+                    "functionResponse": {
+                        "name": fc["name"],
+                        "response": {"result": "\n".join(texts) or "ok", "is_error": bool(res.get("isError"))},
+                    }
+                })
+            with self.lock:
+                self.messages.append({"role": "user", "parts": response_parts + extra_media})
+
+        turn.ended = True
+        turn.items.put(("end", {"is_error": True, "result": "too many tool calls"}))
+
+    def _consume_sse(self, resp, turn):
+        text_buf = []
+        fn_calls = []
+        raw_parts = []
+        turn.cutter = lines.Cutter()
+
+        for evt in parse_sse_lines(resp):
+            if turn.dead or self._aborted.is_set():
+                break
+            if "error" in evt:
+                err = evt["error"]
+                raise RuntimeError(f"{err.get('code', 'gemini_error')}: {err.get('message', err)}")
+            cands = evt.get("candidates") or []
+            if not cands:
+                continue
+            parts = (cands[0].get("content") or {}).get("parts") or []
+            for p in parts:
+                if "text" in p and p["text"] and not p.get("thought"):
+                    chunk = p["text"]
+                    text_buf.append(chunk)
+                    for line in turn.cutter.feed(chunk):
+                        if line.lstrip().startswith(">") and not turn.acting:
+                            turn.acting = True
+                            pc.save(acting=True)
+                        turn.items.put(("line", line))
+                elif "functionCall" in p:
+                    fc = p["functionCall"]
+                    fn_calls.append({"name": fc.get("name", ""), "args": fc.get("args") or {}})
+                    raw_parts.append(p)
+
+        for line in turn.cutter.flush():
+            if line.lstrip().startswith(">") and not turn.acting:
+                turn.acting = True
+                pc.save(acting=True)
+            turn.items.put(("line", line))
+
+        model_parts = []
+        if text_buf:
+            model_parts.append({"text": "".join(text_buf)})
+        model_parts.extend(raw_parts)
+        return model_parts, fn_calls

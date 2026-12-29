@@ -6,6 +6,10 @@
   "anthropic_base_url": null,
   "api_model": "claude-sonnet-4-6",
   "api_quick_model": "claude-haiku-4-5",
+  "gemini_api_key": null,
+  "gemini_base_url": null,
+  "gemini_model": "gemini-2.5-flash",
+  "gemini_quick_model": "gemini-2.5-flash-lite",
   "elevenlabs_env": ".env",
   "elevenlabs_api_key": null,
   "local_voice": "m1",
@@ -16,7 +20,12 @@
   "asr_provider": "cpu",
   "agent_bridge": true,
   "agent_port": 8789,
+  "agent_speak": "ask",
   "agent_auto_approve": [],
+  "dictionary": {
+    "talk dive": "Talkdive",
+    "pie test": "pytest"
+  },
   "agents": {
     "claude": ["claudeAgent", "claude-opus-5-6"]
   },
