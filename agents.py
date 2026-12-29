@@ -11,7 +11,8 @@ Pending permission prompts appear in the overlay as amber cards and can be answe
 ("allow", "deny") without switching windows. If Talkdive is not running, every hook exits 0
 with no output so the agent falls back to its own prompt.
 """
-import hashlib, http.server, json, os, re, socketserver, subprocess, sys, threading, time, urllib.error, urllib.request
+import hashlib, http.client, http.server, json, os, re, socketserver, subprocess, sys, threading, time
+from urllib.parse import urlsplit
 import overlay, settings, system
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -432,6 +433,13 @@ class _ThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def server_bind(self):
+        # Skip HTTPServer.server_bind()'s socket.getfqdn(), which triggers macOS's
+        # Local Network permission prompt via mDNS/reverse DNS on macOS 15+.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "127.0.0.1"
+        self.server_port = self.server_address[1]
+
 
 def _make_handler(store):
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -483,7 +491,7 @@ def _make_handler(store):
     return Handler
 
 
-def start_server(log=lambda m: None, port=None, notify=None):
+def start_server(log=lambda m: None, port=None, notify=None, write_url=True):
     """Start the background agent-hook bridge on 127.0.0.1. Returns its URL."""
     global _store, _server, _url
     if _server is not None:
@@ -496,11 +504,12 @@ def start_server(log=lambda m: None, port=None, notify=None):
         srv = _ThreadingServer(("127.0.0.1", 0), _make_handler(_store))
     _server = srv
     _url = f"http://127.0.0.1:{srv.server_address[1]}"
-    try:
-        with open(URL_FILE, "w", encoding="utf-8") as f:
-            f.write(_url)
-    except OSError:
-        pass
+    if write_url:
+        try:
+            with open(URL_FILE, "w", encoding="utf-8") as f:
+                f.write(_url)
+        except OSError:
+            pass
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     log(f"agent bridge listening on {_url}")
     return _url
@@ -535,10 +544,15 @@ def daemon_url():
 # ---- hook adapter (fail-open CLI invoked by Claude Code / Codex / Cursor)
 
 def _post(url, payload, timeout):
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8", "replace"))
+    parts = urlsplit(url)
+    body = json.dumps(payload).encode("utf-8")
+    conn = http.client.HTTPConnection(parts.hostname or "127.0.0.1", parts.port or DEFAULT_PORT, timeout=timeout)
+    try:
+        conn.request("POST", parts.path or "/", body=body, headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        return json.loads(resp.read().decode("utf-8", "replace"))
+    finally:
+        conn.close()
 
 
 def _project_name(cwd):

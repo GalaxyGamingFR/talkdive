@@ -184,8 +184,10 @@ def _run():
     halo_img = Image.alpha_composite(halo_img.filter(ImageFilter.GaussianBlur(6)), halo_img)
     orb, caption, halo, canvas, field = (system.Layer() for _ in range(5))
     frames, seen, kind = {}, {}, "done"
+    started = float(os.environ.get("TALKDIVE_OVERLAY_STARTED") or _started or time.time())
     for path in (STATUS, DRAW, FOCUS):
-        seen[path] = os.path.getmtime(path) if os.path.exists(path) else 0
+        mtime = os.path.getmtime(path) if os.path.exists(path) else 0
+        seen[path] = mtime if mtime < started else 0
     hide = until = focus_until = esc = n = 0
     was_down = False
 
@@ -273,15 +275,19 @@ def _run():
 
 
 _child = None
+_started = 0.0
 
 
 def start():
     """On a Mac only the main thread of a program may show windows, so there this runs as a program of its own."""
-    global _child
+    global _child, _started
+    _started = time.time()
     if sys.platform != "darwin":
         threading.Thread(target=_run, daemon=True).start()
         return
-    _child = subprocess.Popen([sys.executable, os.path.abspath(__file__)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    env = {**os.environ, "TALKDIVE_OVERLAY_STARTED": str(_started)}
+    _child = subprocess.Popen([sys.executable, os.path.abspath(__file__)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              text=True, env=env)
 
     def listen():
         for line in _child.stdout:

@@ -1,6 +1,6 @@
 """Unit tests for Glance-inspired upgrades: agent bridge, usage probe, error classification,
 call/camera detection, Bluetooth mic avoidance, overlay cards, verified dictation, and TTS/ASR."""
-import json, os, queue, sys, tempfile, threading, time, urllib.request
+import json, os, queue, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import HeyClaude, Jarvis, agents, callcheck, dictate, overlay, pc, speech, system, tools
@@ -97,13 +97,10 @@ print("hook installer merge: ok")
 
 # 4. Live local HTTP agent bridge (allow, deny, external resolution, high-risk guard)
 events_seen = []
-url = agents.start_server(log=lambda *_: None, port=0, notify=lambda k, t: events_seen.append((k, t)))
+url = agents.start_server(log=lambda *_: None, port=0, notify=lambda k, t: events_seen.append((k, t)), write_url=False)
 try:
     def post(path, body):
-        req = urllib.request.Request(url + path, data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(req, timeout=5) as r:
-            return json.loads(r.read().decode())
+        return agents._post(url + path, body, timeout=5)
 
     # 4a. Voice allow resolves held permission
     holder = {}
