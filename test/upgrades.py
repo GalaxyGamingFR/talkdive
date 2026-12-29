@@ -6,15 +6,16 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import HeyClaude, Jarvis, agents, api_brain, callcheck, dictate, install, overlay, pc, speech, system, tools
 
 
-# 1. Error classification
+# 1. Error classification (provider-aware)
 assert agents.classify_error("HTTP 429 rate limit exceeded")["kind"] == "quota"
+assert "gemini" in agents.spoken_error("429 RESOURCE_EXHAUSTED", provider="gemini").lower()
+assert "api key" in agents.spoken_error("401 invalid_api_key", provider="anthropic").lower()
+assert "claude auth login" in agents.spoken_error("401 unauthorized", provider="claude_cli").lower()
 assert agents.classify_error("529 Overloaded")["kind"] == "overloaded"
 assert agents.classify_error("ECONNREFUSED fetch failed")["kind"] == "network"
-assert agents.classify_error("401 unauthorized - not logged in")["kind"] == "auth"
 assert agents.classify_error("SIGINT user cancelled")["kind"] == "interrupted"
 assert agents.classify_error("something failed")["kind"] == "error"
 assert agents.classify_error("all good") is None
-assert "limit" in agents.spoken_error("429 quota").lower()
 print("error classification: ok")
 
 
@@ -71,19 +72,41 @@ fake_proc.out.put(None)
 print("claude usage probe: ok")
 
 
-# 3. Tool fingerprinting, risk classification, and idempotent hook merge
+# 3. Tool fingerprinting, full-command risk classification, and safe idempotent hook merge
 fp1 = agents.tool_fingerprint("Bash", {"b": 2, "a": 1})
 fp2 = agents.tool_fingerprint("Bash", {"a": 1, "b": 2})
 assert fp1 == fp2 and len(fp1) == 24
-assert agents.risk_level("Bash: rm -rf /tmp/x") == "high"
-assert agents.risk_level("Bash: git push --force origin main") == "high"
-assert agents.risk_level("Bash: del /f /s /q C:\\temp") == "high"
+for dangerous in (
+    "Bash: rm -rf /tmp/x",
+    "Bash: rm -r -f /tmp/x",
+    "Bash: git push -f origin main",
+    "Bash: git push --force origin main",
+    "Bash: git reset --hard HEAD~1",
+    "Bash: git clean -fdx",
+    "Bash: Remove-Item C:\\temp -Force -Recurse",
+    "Bash: del /q /f /s C:\\temp",
+    "Bash: npm run build && " + ("echo ok && " * 12) + "rm -rf ~/Documents",
+):
+    assert agents.risk_level(dangerous) == "high", f"missed high risk: {dangerous}"
 assert agents.risk_level("Bash: git push origin feature") == "medium"
 assert agents.risk_level("Bash: pytest -q") == "low"
 
+# Long command risk must surface dangerous tail in preview & NEVER auto-approve
+long_cmd = "npm run build && " + ("echo step && " * 10) + "rm -rf ~/Documents"
+assert "rm -rf" in agents.preview_tool("Bash", {"command": long_cmd})
+assert agents.risk_level(agents.full_tool_text("Bash", {"command": long_cmd})) == "high"
+
+# Hook reply formats: Claude + Codex use hookSpecificOutput; Cursor has no approval hook
+assert agents.format_permission_reply("claude", "allow")["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+assert agents.format_permission_reply("codex", "deny")["hookSpecificOutput"]["decision"]["behavior"] == "deny"
+assert agents.format_permission_reply("cursor", "allow") is None
+
 foreign = {"matcher": "*", "hooks": [{"type": "command", "command": "/usr/local/bin/notchpilot-claude-hook PreToolUse"}]}
 base_cfg = {"theme": "dark", "hooks": {"PreToolUse": [foreign]}}
-entries = agents.claude_hook_entries("/venv/bin/python", "/repo/agents.py")
+entries = agents.claude_hook_entries(r"C:\Users\me\venv\Scripts\python.exe", r"C:\Users\me\repo\agents.py")
+# Claude hooks use Windows-safe `command` + `args` with forward slashes
+perm_h = entries["PermissionRequest"][0]["hooks"][0]
+assert perm_h["args"][-1] == "PermissionRequest" and "\\" not in perm_h["command"], perm_h
 merged1 = agents.merge_hooks(base_cfg, entries)
 merged2 = agents.merge_hooks(merged1, entries)
 assert merged1 == merged2, "merge must be idempotent"
@@ -92,15 +115,55 @@ assert merged1["hooks"]["PreToolUse"][0] == foreign, "foreign hooks must survive
 assert len(merged1["hooks"]["PreToolUse"]) == 2
 stripped = agents.strip_our_hooks(merged1)
 assert stripped == base_cfg, (stripped, base_cfg)
-print("hook installer merge: ok")
+
+# Safe JSON reader: handles UTF-8 BOM, refuses to overwrite invalid JSON, writes .bak
+tmp_hooks = tempfile.mkdtemp()
+bom_path = os.path.join(tmp_hooks, "bom.json")
+with open(bom_path, "wb") as f:
+    f.write(b'\xef\xbb\xbf{"permissions": {"deny": ["Bash(rm*)"]}}')
+assert agents._read_json_file(bom_path, strict=True)["permissions"]["deny"] == ["Bash(rm*)"]
+bad_path = os.path.join(tmp_hooks, "bad.json")
+with open(bad_path, "w", encoding="utf-8") as f:
+    f.write('{"permissions": {"deny": ["x"],}}')
+try:
+    agents._read_json_file(bad_path, strict=True)
+    raise AssertionError("invalid JSON must raise ValueError")
+except ValueError:
+    pass
+agents._write_json_file(bom_path, {"ok": True})
+assert os.path.exists(bom_path + ".talkdive.bak")
+print("hook installer merge and safety: ok")
 
 
-# 4. Live local HTTP agent bridge (allow, deny, external resolution, high-risk guard)
+# 4. Live authenticated HTTP agent bridge (token/Origin/Host/Content-Type, allow/deny, external release, high-risk guard)
+import http.client
+from urllib.parse import urlsplit
 events_seen = []
 url = agents.start_server(log=lambda *_: None, port=0, notify=lambda k, t: events_seen.append((k, t)), write_url=False)
+tok = agents.bridge_token()
 try:
+    def raw_post(path, body_bytes, headers):
+        p = urlsplit(url)
+        conn = http.client.HTTPConnection(p.hostname, p.port, timeout=5)
+        try:
+            conn.request("POST", path, body=body_bytes, headers=headers)
+            r = conn.getresponse()
+            return r.status, r.read().decode("utf-8", "replace")
+        finally:
+            conn.close()
+
+    # Security checks: unauthenticated, Origin header, bad Host, text/plain all rejected!
+    st, _ = raw_post("/decision", b'{"decision":"allow"}', {"Content-Type": "application/json"})
+    assert st == 403, f"expected 403 without token, got {st}"
+    st, _ = raw_post("/decision", b'{"decision":"allow"}', {"Content-Type": "application/json", "X-Talkdive-Token": tok, "Origin": "https://evil.example"})
+    assert st == 403, f"expected 403 with Origin header, got {st}"
+    st, _ = raw_post("/decision", b'{"decision":"allow"}', {"Content-Type": "text/plain", "X-Talkdive-Token": tok})
+    assert st == 415, f"expected 415 for text/plain, got {st}"
+    st, _ = raw_post("/decision", b'{"decision":"allow"}', {"Content-Type": "application/json", "X-Talkdive-Token": tok, "Host": "evil.example"})
+    assert st == 403, f"expected 403 for bad Host, got {st}"
+
     def post(path, body):
-        return agents._post(url + path, body, timeout=5)
+        return agents._post(url + path, body, timeout=5, token=tok)
 
     # 4a. Voice allow resolves held permission
     holder = {}
@@ -114,6 +177,12 @@ try:
         time.sleep(0.02)
     assert agents.store().has_pending()
     assert "waiting" in agents.store().summary().lower()
+    # Local command guard: live session Recording.likely() must NOT guess local commands early!
+    assert Jarvis.local_command("allow it")
+    assert Jarvis.local_command("Dictate: Ship version one.")
+    assert Jarvis.local_command("how much cloud usage do I have left?")
+    assert Jarvis.local_command("agent status")
+    assert not Jarvis.local_command("open firefox and search for cats")
     reply = agents.store().decide("allow")
     assert "Allowed" in reply
     t.join(2)
@@ -137,24 +206,38 @@ try:
     assert holder2.get("decision") == "fallback", holder2
     assert not agents.store().has_pending()
 
-    # 4c. High risk is NEVER auto-approved even if settings allow everything
-    old_auto = agents.settings._own.get("agent_auto_approve")
-    agents.settings._own["agent_auto_approve"] = [".*"]
+    # 4c. High risk is NEVER auto-approved (even on long commands past 87 chars!)
+    old_auto = Jarvis.settings._own.get("agent_auto_approve")
+    Jarvis.settings._own["agent_auto_approve"] = [".*"]
     try:
         assert not agents.store()._auto_allowed("Bash", "Bash: rm -rf /", "high")
         assert agents.store()._auto_allowed("Bash", "Bash: npm test", "low")
+        # Full wait_permission on a long command with rm -rf past char 87 must NOT auto-approve
+        holder3 = {}
+        t3 = threading.Thread(target=lambda: holder3.update(post("/permission", {
+            "source": "claude", "agent_id": "claude:s3", "project": "talkdive",
+            "tool_name": "Bash", "tool_input": {"command": long_cmd}, "timeout": 5,
+        })), daemon=True)
+        t3.start()
+        end = time.time() + 2
+        while not agents.store().has_pending() and time.time() < end:
+            time.sleep(0.02)
+        assert agents.store().has_pending(), "long high-risk command must wait for approval, not auto-approve"
+        agents.store().decide("deny")
+        t3.join(2)
+        assert holder3.get("decision") == "deny", holder3
     finally:
         if old_auto is None:
-            agents.settings._own.pop("agent_auto_approve", None)
+            Jarvis.settings._own.pop("agent_auto_approve", None)
         else:
-            agents.settings._own["agent_auto_approve"] = old_auto
+            Jarvis.settings._own["agent_auto_approve"] = old_auto
 
     # 4d. Stop event updates session and notifies
     post("/event", {"source": "codex", "agent_id": "codex:t1", "project": "api", "event": "Stop"})
     assert any(k == "done" and "codex" in txt for k, txt in events_seen)
 finally:
     agents.stop_server()
-print("agent bridge: ok")
+print("agent bridge and auth: ok")
 
 
 # 5. Call detection & Bluetooth mic avoidance
@@ -427,10 +510,31 @@ finally:
     gem_srv.shutdown()
     gem_srv.server_close()
 
+# Verify safe history trimming (never leaves assistant/model or orphan tool_result/functionResponse first)
+anth_hist = []
+for i in range(15):
+    anth_hist.append({"role": "user", "content": [{"type": "text", "text": f"q{i}"}]})
+    anth_hist.append({"role": "assistant", "content": [{"type": "tool_use", "id": f"t{i}", "name": "briefing", "input": {}}]})
+    anth_hist.append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"t{i}", "content": "ok"}]})
+    anth_hist.append({"role": "assistant", "content": [{"type": "text", "text": f"a{i}"}]})
+trimmed_a = api_brain.trim_anthropic_history(anth_hist, 24)
+assert api_brain._is_anthropic_real_user(trimmed_a[0]), trimmed_a[0]
+assert len(trimmed_a) <= 24
+
+gem_hist = []
+for i in range(15):
+    gem_hist.append({"role": "user", "parts": [{"text": f"q{i}"}]})
+    gem_hist.append({"role": "model", "parts": [{"functionCall": {"id": f"c{i}", "name": "briefing", "args": {}}}]})
+    gem_hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"c{i}", "name": "briefing", "response": {"result": "ok"}}}]})
+    gem_hist.append({"role": "model", "parts": [{"text": f"a{i}"}]})
+trimmed_g = api_brain.trim_gemini_history(gem_hist, 24)
+assert api_brain._is_gemini_real_user(trimmed_g[0]), trimmed_g[0]
+assert len(trimmed_g) <= 24
+
 # Verify optional agent spoken readback
 spoken_log = []
-old_speak = agents.settings._own.get("agent_speak")
-agents.settings._own["agent_speak"] = "ask"
+old_speak = Jarvis.settings._own.get("agent_speak")
+Jarvis.settings._own["agent_speak"] = "ask"
 try:
     st_sp = agents.Store(notify=lambda *_: None, speak=spoken_log.append)
     st_sp.on_event({"source": "claude", "agent_id": "c:1", "project": "demo", "event": "Stop"})
@@ -439,7 +543,7 @@ try:
     assert len(spoken_log) == 1 and "demo" in spoken_log[0], spoken_log
 finally:
     if old_speak is None:
-        agents.settings._own.pop("agent_speak", None)
+        Jarvis.settings._own.pop("agent_speak", None)
     else:
-        agents.settings._own["agent_speak"] = old_speak
-print("gemini backend, native video, dictionary and spoken readback: ok")
+        Jarvis.settings._own["agent_speak"] = old_speak
+print("gemini backend, history trim, dictionary and spoken readback: ok")

@@ -1,12 +1,13 @@
 """Everything Jarvis needs from Windows itself. on_mac.py does the same jobs, with the same names, on a Mac."""
-import asyncio, ctypes, json, os, subprocess, time, winsound
+import asyncio, ctypes, json, os, shutil, subprocess, time, winsound
 from ctypes import POINTER, c_int, c_uint, c_void_p, wintypes
 import comtypes
 from comtypes import COMMETHOD, GUID, HRESULT, IUnknown
 
 NO_WINDOW = 0x08000000
 FONT, BOLD = "segoeui.ttf", "segoeuib.ttf"
-CLAUDE, T3 = "~/.local/bin/claude.exe", ["cmd", "/c", os.path.expanduser(r"~\.t3\bin\t3.cmd")]
+CLAUDE = shutil.which("claude") or "~/.local/bin/claude.exe"
+T3 = ["cmd", "/c", os.path.expanduser(r"~\.t3\bin\t3.cmd")]
 TOP = 6           # how far from the top of the screen the orb sits
 ALIASES = {"t3": "t3 code (beta)", "t3 code": "t3 code (beta)", "files": "file explorer"}
 

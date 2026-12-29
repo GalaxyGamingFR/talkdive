@@ -258,10 +258,10 @@ def configure_interactive():
     claude_bin = find_claude_cli()
     if claude_bin:
         _say(f"  Detected Claude Code CLI at: {claude_bin}")
-    _say("  1) Claude subscription via Claude Code CLI (no API costs)")
+    _say("  1) Claude subscription via Claude Code CLI (uses your existing plan)")
     _say("  2) Anthropic API key (no Claude Code required)")
-    _say("  3) Google Gemini API key (free tier available + native MP4 video watching)")
-    default_choice = "1" if claude_bin else "3"
+    _say("  3) Google Gemini API key (free tier available, native video watching)")
+    default_choice = "1" if claude_bin else "2"
     choice = _ask("Choose backend (1, 2, or 3)", default_choice)
 
     patch = {}
@@ -284,6 +284,7 @@ def configure_interactive():
         import settings
         existing = settings.secret("GEMINI_API_KEY", "gemini_api_key", include_environ=True)
         hint = "keep existing" if existing else ""
+        _say("  Note: Google AI Studio's free tier may use prompts/screenshots to improve Google products.")
         key = _ask("Enter your GEMINI_API_KEY (from aistudio.google.com)", hint)
         if key and key != "keep existing":
             set_env_var("GEMINI_API_KEY", key)
@@ -292,7 +293,10 @@ def configure_interactive():
             _say("  Tip: install ffmpeg for native MP4 video clips in watch/watch_live (multi-frame works without it).")
     else:
         patch["auth_mode"] = "subscription"
-        if not claude_bin:
+        if claude_bin:
+            if _yes("Run `claude auth login` now if you aren't signed in yet?", default=False):
+                subprocess.run([claude_bin, "auth", "login"], check=False)
+        else:
             _say("  Note: install Claude Code from https://claude.ai/code and run `claude auth login`.")
 
     _say("\n[3/4] Voice")
@@ -309,15 +313,20 @@ def configure_interactive():
 
     update_settings(patch)
 
-    _say("\n[4/4] Coding-agent voice approvals (Claude Code / Codex / Cursor)")
-    if _yes("Install Talkdive hooks so you can say 'allow'/'deny' to agent prompts?", default=True):
+    _say("\n[4/4] Coding-agent hooks (voice approvals for Claude Code & Codex; status alerts for Cursor)")
+    if _yes("Install Talkdive hooks into detected ~/.claude, ~/.codex, ~/.cursor configs? (backs up first)", default=False):
         sys.path.insert(0, HERE)
         import agents
-        res = agents.install_hooks()
-        if res:
-            _say("  Installed hooks for: " + ", ".join(res))
-        else:
-            _say("  No ~/.claude, ~/.codex, or ~/.cursor directories found yet (run `python agents.py install` later).")
+        try:
+            res = agents.install_hooks()
+            if res:
+                _say("  Installed hooks for: " + ", ".join(res))
+                if "codex" in res:
+                    _say("  Note: Codex requires trusting new hooks in ~/.codex/hooks.json before they fire.")
+            else:
+                _say("  No ~/.claude, ~/.codex, or ~/.cursor directories found yet (run `python agents.py install` later).")
+        except ValueError as e:
+            _say(f"  Skipped hook install: {e}")
 
     _say("\nSetup complete!")
     if sys.platform == "win32":

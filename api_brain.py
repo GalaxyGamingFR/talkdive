@@ -27,6 +27,51 @@ def _anthropic_tools():
     return out
 
 
+def _is_anthropic_real_user(msg):
+    """True when msg is a top-level user prompt (not a tool_result reply)."""
+    if msg.get("role") != "user":
+        return False
+    c = msg.get("content")
+    if isinstance(c, list) and any(isinstance(p, dict) and p.get("type") == "tool_result" for p in c):
+        return False
+    return True
+
+
+def trim_anthropic_history(messages, max_len=MAX_HISTORY):
+    """Trim message history only at real user-turn boundaries (never orphaning assistant/tool_result)."""
+    if len(messages) <= max_len:
+        return messages
+    start = len(messages) - max_len
+    for i in range(start, len(messages)):
+        if _is_anthropic_real_user(messages[i]):
+            return messages[i:]
+    # Fall back to last real user turn if every recent message is part of one long tool loop.
+    for i in range(start - 1, -1, -1):
+        if _is_anthropic_real_user(messages[i]):
+            return messages[i:]
+    return messages[-max_len:]
+
+
+def _is_gemini_real_user(msg):
+    """True when msg is a top-level user turn (not a functionResponse)."""
+    if msg.get("role") != "user":
+        return False
+    parts = msg.get("parts") or []
+    return not any(isinstance(p, dict) and "functionResponse" in p for p in parts)
+
+
+def trim_gemini_history(contents, max_len=MAX_HISTORY):
+    """Trim Gemini contents only at real user-turn boundaries (never orphaning model/functionResponse)."""
+    if len(contents) <= max_len:
+        return contents
+    start = len(contents) - max_len
+    for i in range(start, len(contents)):
+        if _is_gemini_real_user(contents[i]):
+            return contents[i:]
+    for i in range(start - 1, -1, -1):
+        if _is_gemini_real_user(contents[i]):
+            return contents[i:]
+    return contents[-max_len:]
 def _strip_old_images(messages, keep_last=2):
     """Replace base64 images in older turns with a short placeholder to keep token cost low."""
     img_turns = [i for i, m in enumerate(messages) if m.get("role") == "user"
@@ -117,8 +162,7 @@ class DirectSession:
         self._aborted.clear()
         with self.lock:
             self.messages.append({"role": "user", "content": content})
-            if len(self.messages) > MAX_HISTORY:
-                self.messages = self.messages[-MAX_HISTORY:]
+            self.messages = trim_anthropic_history(self.messages, MAX_HISTORY)
 
         try:
             self._run_loop(turn, model)
@@ -369,8 +413,7 @@ class GeminiSession:
         self._aborted.clear()
         with self.lock:
             self.messages.append({"role": "user", "parts": _to_gemini_parts(content)})
-            if len(self.messages) > MAX_HISTORY:
-                self.messages = self.messages[-MAX_HISTORY:]
+            self.messages = trim_gemini_history(self.messages, MAX_HISTORY)
 
         try:
             self._run_loop(turn, model)
@@ -433,12 +476,13 @@ class GeminiSession:
                         texts.append(part.get("text", ""))
                     elif part.get("type") in ("image", "video"):
                         extra_media.extend(_to_gemini_parts([part]))
-                response_parts.append({
-                    "functionResponse": {
-                        "name": fc["name"],
-                        "response": {"result": "\n".join(texts) or "ok", "is_error": bool(res.get("isError"))},
-                    }
-                })
+                fresp = {
+                    "name": fc["name"],
+                    "response": {"result": "\n".join(texts) or "ok", "is_error": bool(res.get("isError"))},
+                }
+                if fc.get("id"):
+                    fresp["id"] = fc["id"]
+                response_parts.append({"functionResponse": fresp})
             with self.lock:
                 self.messages.append({"role": "user", "parts": response_parts + extra_media})
 
@@ -472,7 +516,10 @@ class GeminiSession:
                         turn.items.put(("line", line))
                 elif "functionCall" in p:
                     fc = p["functionCall"]
-                    fn_calls.append({"name": fc.get("name", ""), "args": fc.get("args") or {}})
+                    fn_calls.append({"id": fc.get("id"), "name": fc.get("name", ""), "args": fc.get("args") or {}})
+                    raw_parts.append(p)
+                elif p.get("thought") or p.get("thoughtSignature"):
+                    # Preserve Gemini 3.x thought/signature parts so function-call continuations validate.
                     raw_parts.append(p)
 
         for line in turn.cutter.flush():

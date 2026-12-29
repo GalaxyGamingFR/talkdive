@@ -6,24 +6,61 @@
   agents.py usage          print Claude subscription limits without spending tokens
   agents.py hook SRC EVT   called by an agent hook; reads stdin JSON, always fails open
 
-When HeyClaude.py is running, a local HTTP server listens on 127.0.0.1 (port 8789 by default).
-Pending permission prompts appear in the overlay as amber cards and can be answered by voice
-("allow", "deny") without switching windows. If Talkdive is not running, every hook exits 0
-with no output so the agent falls back to its own prompt.
+When HeyClaude.py is running, a local HTTP server listens on 127.0.0.1 (port 8789 by default),
+authenticated by a per-session secret token and strict Host/Origin/Content-Type checks.
+Pending Claude Code (and Codex, once trusted) permission prompts appear in the overlay as amber
+cards and can be answered by voice ("allow", "deny") without switching windows. Cursor hooks
+provide live status and completion notifications. If Talkdive is not running, every hook exits 0
+quickly with no output so the host agent falls back to its own prompt.
 """
-import hashlib, http.client, http.server, json, os, re, socketserver, subprocess, sys, threading, time
+import hashlib, hmac, http.client, http.server, json, os, re, secrets, socketserver, subprocess, sys, threading, time
 from urllib.parse import urlsplit
-import overlay, settings, system
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-URL_FILE = os.path.join(HERE, "agent-url.txt")
-DEFAULT_PORT = int(settings.get("agent_port", 8789))
+BRIDGE_FILE = os.path.join(HERE, "agent-bridge.json")
+LEGACY_URL_FILE = os.path.join(HERE, "agent-url.txt")
 MARKER = "agents.py"
 
+# Lazy accessors so `agents.py hook SRC EVT` stays pure-stdlib and exits in <50 ms when Talkdive is off.
+def _settings():
+    import settings
+    return settings
+
+
+def _system():
+    import system
+    return system
+
+
+def _overlay():
+    import overlay
+    return overlay
+
+
+def _default_port():
+    try:
+        return int(_settings().get("agent_port", 8789))
+    except Exception:
+        return 8789
+
+
 HIGH_RISK = re.compile(
-    r"\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r|\bsudo\b|\bdrop\s+(?:table|database)\b|"
-    r"--force\b|--no-verify\b|curl\b.+\|\s*(?:ba)?sh|\bwget\b.+\|\s*(?:ba)?sh|\bmkfs\b|\bdd\s+if=|"
-    r"\b(?:del|erase)\s+/[a-z]*f|\b(?:rd|rmdir)\s+/[a-z]*s|remove-item\b.+-recurse.+-force|\bformat\s+[a-z]:",
+    r"(?:"
+    r"\brm\b(?=[^\n;&|]*(?:\s-[a-z]*r|\s--recursive\b))(?=[^\n;&|]*(?:\s-[a-z]*f|\s--force\b))"
+    r"|\bgit\s+push\b[^\n;&|]*(?:\s-f\b|\s--force(?:-with-lease)?\b)"
+    r"|\bgit\s+reset\s+--hard\b"
+    r"|\bgit\s+clean\b[^\n;&|]*\s-[a-z]*f"
+    r"|\bremove-item\b(?=[^\n;&|]*-recurse\b)(?=[^\n;&|]*-force\b)"
+    r"|\b(?:del|erase)\b[^\n;&|]*(?:/[a-z]*f\b|(?=[^\n;&|]*/[a-z]*q\b)(?=[^\n;&|]*/[a-z]*s\b))"
+    r"|\b(?:rd|rmdir)\b[^\n;&|]*/[a-z]*s\b"
+    r"|\bsudo\b"
+    r"|\bdrop\s+(?:table|database)\b"
+    r"|--no-verify\b"
+    r"|\b(?:curl|wget)\b[^\n]*\|\s*(?:ba|z|da)?sh\b"
+    r"|\bmkfs(?:\.\w+)?\b"
+    r"|\bdd\s+if="
+    r"|\bformat\s+[a-z]:"
+    r")",
     re.I,
 )
 MEDIUM_RISK = re.compile(
@@ -34,24 +71,31 @@ MEDIUM_RISK = re.compile(
 
 # ---- error classification
 
-def classify_error(reason):
-    """Turn a raw Claude/agent failure string into a kind and a short spoken sentence, or None."""
+def classify_error(reason, provider="claude_cli"):
+    """Turn a raw API/agent failure string into a kind and a short spoken sentence, or None."""
     text = str(reason or "").strip()
     if not text:
         return None
     low = text.lower()
-    if re.search(r"quota|usage limit|session limit|rate.?limit|\b429\b", low):
-        return {"kind": "quota", "retryable": True,
-                "spoken": "You've hit your Claude limit. Try again after it resets."}
-    if re.search(r"overloaded|\b529\b|\b50[0234]\b|api error", low):
+    is_gemini = provider == "gemini"
+    is_anthropic_key = provider == "anthropic"
+    name = "Gemini" if is_gemini else "Claude"
+    if re.search(r"quota|usage limit|session limit|rate.?limit|resource_exhausted|\b429\b", low):
+        spoken = ("You've hit your Gemini rate limit. Try again in a moment." if is_gemini
+                  else "You've hit your Anthropic API rate limit. Try again in a moment." if is_anthropic_key
+                  else "You've hit your Claude limit. Try again after it resets.")
+        return {"kind": "quota", "retryable": True, "spoken": spoken}
+    if re.search(r"overloaded|\b529\b|\b50[0234]\b|unavailable|api error", low):
         return {"kind": "overloaded", "retryable": True,
-                "spoken": "Claude is overloaded right now. Try again in a moment."}
-    if re.search(r"not logged in|unauthorized|\b401\b|authentication|sign in|login required", low):
-        return {"kind": "auth", "retryable": False,
-                "spoken": "Claude isn't signed in. Run claude auth login."}
+                "spoken": f"{name} is overloaded right now. Try again in a moment."}
+    if re.search(r"not logged in|unauthorized|invalid.?api.?key|api_key_invalid|permission_denied|\b401\b|\b403\b|authentication|sign in|login required", low):
+        spoken = ("Your Gemini API key was rejected. Check your dot env or settings file." if is_gemini
+                  else "Your Anthropic API key was rejected. Check your dot env or settings file." if is_anthropic_key
+                  else "Claude isn't signed in. Run claude auth login.")
+        return {"kind": "auth", "retryable": False, "spoken": spoken}
     if re.search(r"network|econn|etimedout|\btimeout\b|socket|fetch failed|enotfound|dns|offline", low):
         return {"kind": "network", "retryable": True,
-                "spoken": "I couldn't reach Claude. Check your internet connection."}
+                "spoken": f"I couldn't reach {name}. Check your internet connection."}
     if re.search(r"abort|interrupt|cancel|sigint|sigterm|ctrl-?c|user (?:stopped|cancel)", low):
         return {"kind": "interrupted", "retryable": False, "spoken": "Stopped."}
     if re.search(r"error|fail|exception|crash|denied", low):
@@ -59,8 +103,8 @@ def classify_error(reason):
     return None
 
 
-def spoken_error(reason):
-    hit = classify_error(reason)
+def spoken_error(reason, provider="claude_cli"):
+    hit = classify_error(reason, provider=provider)
     return hit["spoken"] if hit else "Sorry, that didn't work."
 
 
@@ -156,6 +200,7 @@ def format_usage(parsed, now=None):
 
 def probe_claude_usage(claude_bin=None, config_dir=None, timeout=15):
     """Query Claude Code's plan limits with zero tokens and no persisted session."""
+    settings, system = _settings(), _system()
     binary = claude_bin or settings.path("claude", system.CLAUDE)
     if not binary or not os.path.exists(binary):
         return {"unavailable": "not_installed"}
@@ -216,17 +261,42 @@ def tool_fingerprint(tool_name, tool_input):
         return None
 
 
+def full_tool_text(tool_name, tool_input):
+    """Full untruncated text of a tool call for risk classification (never truncated!)."""
+    name = str(tool_name or "tool")
+    if isinstance(tool_input, dict):
+        parts = []
+        for key in ("command", "cmd", "script", "code", "file_path", "path", "pattern", "url", "query", "description"):
+            val = tool_input.get(key)
+            if isinstance(val, str) and val.strip():
+                parts.append(val)
+        if not parts and tool_input:
+            try:
+                parts.append(json.dumps(tool_input, sort_keys=True))
+            except (TypeError, ValueError):
+                parts.append(str(tool_input))
+        if parts:
+            return f"{name}: " + " ".join(parts)
+    elif isinstance(tool_input, str) and tool_input.strip():
+        return f"{name}: {tool_input}"
+    return name
+
+
 def preview_tool(tool_name, tool_input):
-    """Short human-readable summary of a tool call for the overlay and voice readout."""
+    """Short human-readable summary of a tool call for the overlay, surfacing any high-risk tail."""
     name = str(tool_name or "tool")
     inp = tool_input if isinstance(tool_input, dict) else {}
     for key in ("command", "cmd", "file_path", "path", "pattern", "url", "query", "description"):
         val = inp.get(key)
         if isinstance(val, str) and val.strip():
             short = " ".join(val.split())
-            if len(short) > 90:
-                short = short[:87] + "..."
-            return f"{name}: {short}"
+            if len(short) <= 90:
+                return f"{name}: {short}"
+            m = HIGH_RISK.search(short)
+            if m and m.start() >= 60:
+                tail = short[max(0, m.start() - 10):m.end() + 28]
+                return f"{name}: {short[:36]}... {tail}"
+            return f"{name}: {short[:87]}..."
     return name
 
 
@@ -249,13 +319,13 @@ class Store:
         self.sessions = {}   # agent_id -> dict
         self.pending = {}    # request_id -> dict(event, decision, ...)
         self.order = []      # request_ids in arrival order
-        self.notify = notify or overlay.show
+        self.notify = notify or _overlay().show
         self.log = log
         self._speak_fn = speak
 
     def _maybe_speak(self, level, text):
         """Optional spoken readback ('ask' speaks permissions/errors; 'all' also speaks completions)."""
-        mode = str(settings.get("agent_speak") or "off").lower()
+        mode = str(_settings().get("agent_speak") or "off").lower()
         if mode in ("false", "off", "0", "none", ""):
             return
         if mode == "ask" and level != "ask":
@@ -273,13 +343,13 @@ class Store:
                 self.log(f"agent speak failed: {type(e).__name__} {e}")
         threading.Thread(target=_go, daemon=True).start()
 
-    def _auto_allowed(self, tool_name, preview, risk):
+    def _auto_allowed(self, tool_name, full_text, risk):
         if risk == "high":
             return False
-        rules = settings.get("agent_auto_approve") or []
+        rules = _settings().get("agent_auto_approve") or []
         for pat in rules:
             try:
-                if re.search(pat, preview, re.I) or re.fullmatch(pat, tool_name, re.I):
+                if re.search(pat, full_text, re.I) or re.fullmatch(pat, tool_name, re.I):
                     return True
             except re.error:
                 continue
@@ -313,7 +383,6 @@ class Store:
                 tag = "HIGH RISK · " if gate["risk"] == "high" else ""
                 self.notify("ask", f"{tag}{gate['agent']} · {gate['project']}: {gate['preview']}")
                 return
-        # Nothing pending: let the normal session overlay manage itself.
 
     def on_event(self, evt):
         agent_id = str(evt.get("agent_id") or evt.get("session_id") or "unknown")
@@ -366,11 +435,13 @@ class Store:
         project = str(req.get("project") or "project")
         tool_name = str(req.get("tool_name") or "tool")
         tool_input = req.get("tool_input") or {}
+        full_text = full_tool_text(tool_name, tool_input)
         preview = str(req.get("preview") or preview_tool(tool_name, tool_input))
         fp = req.get("fingerprint") or tool_fingerprint(tool_name, tool_input)
-        risk = risk_level(preview)
+        # Always score risk on the FULL untruncated command/input (plus preview as fallback).
+        risk = risk_level(full_text + "\n" + preview)
 
-        if self._auto_allowed(tool_name, preview, risk):
+        if self._auto_allowed(tool_name, full_text, risk):
             self.log(f"agent bridge: auto-approved {source} ({project}): {preview}")
             return {"decision": "allow", "auto": True}
 
@@ -451,11 +522,12 @@ class Store:
         return ". ".join(bits) + "."
 
 
-# ---- local HTTP server
+# ---- authenticated local HTTP server (loopback only, Host/Origin/Token checked)
 
 _store = None
 _server = None
 _url = None
+_token = None
 
 
 class _ThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -470,7 +542,9 @@ class _ThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.server_port = self.server_address[1]
 
 
-def _make_handler(store):
+def _make_handler(store, expected_token, expected_port):
+    allowed_hosts = {f"127.0.0.1:{expected_port}", f"localhost:{expected_port}", "127.0.0.1", "localhost"}
+
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
@@ -483,6 +557,26 @@ def _make_handler(store):
             self.end_headers()
             self.wfile.write(body)
 
+        def _authorized(self, is_post=False):
+            # Reject cross-origin browser requests (browsers always send Origin on cross-origin POST).
+            if self.headers.get("Origin"):
+                self._json(403, {"error": "origin_rejected"})
+                return False
+            host = (self.headers.get("Host") or "").strip().lower()
+            if host not in allowed_hosts:
+                self._json(403, {"error": "bad_host"})
+                return False
+            supplied = (self.headers.get("X-Talkdive-Token") or "").strip()
+            if not supplied or not hmac.compare_digest(supplied, expected_token):
+                self._json(403, {"error": "unauthorized"})
+                return False
+            if is_post:
+                ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ctype != "application/json":
+                    self._json(415, {"error": "unsupported_media_type"})
+                    return False
+            return True
+
         def _read_json(self):
             length = int(self.headers.get("Content-Length") or 0)
             if length <= 0 or length > 2_000_000:
@@ -490,6 +584,8 @@ def _make_handler(store):
             return json.loads(self.rfile.read(length).decode("utf-8", "replace"))
 
         def do_GET(self):
+            if not self._authorized(is_post=False):
+                return
             if self.path == "/state":
                 with store.lock:
                     self._json(200, {
@@ -503,6 +599,8 @@ def _make_handler(store):
             self._json(404, {"error": "not_found"})
 
         def do_POST(self):
+            if not self._authorized(is_post=True):
+                return
             try:
                 body = self._read_json()
             except ValueError:
@@ -521,22 +619,33 @@ def _make_handler(store):
 
 
 def start_server(log=lambda m: None, port=None, notify=None, write_url=True):
-    """Start the background agent-hook bridge on 127.0.0.1. Returns its URL."""
-    global _store, _server, _url
+    """Start the authenticated background agent-hook bridge on 127.0.0.1. Returns its URL."""
+    global _store, _server, _url, _token
     if _server is not None:
         return _url
-    _store = Store(notify=notify or overlay.show, log=log)
-    want = DEFAULT_PORT if port is None else port
+    _store = Store(notify=notify or _overlay().show, log=log)
+    _token = secrets.token_hex(32)
+    want = _default_port() if port is None else port
+    # Bind first to learn actual port (needed for Host header allowlist when port=0).
     try:
-        srv = _ThreadingServer(("127.0.0.1", want), _make_handler(_store))
+        srv = _ThreadingServer(("127.0.0.1", want), http.server.BaseHTTPRequestHandler)
     except OSError:
-        srv = _ThreadingServer(("127.0.0.1", 0), _make_handler(_store))
+        srv = _ThreadingServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
+    actual_port = srv.server_address[1]
+    srv.RequestHandlerClass = _make_handler(_store, _token, actual_port)
     _server = srv
-    _url = f"http://127.0.0.1:{srv.server_address[1]}"
+    _url = f"http://127.0.0.1:{actual_port}"
     if write_url:
         try:
-            with open(URL_FILE, "w", encoding="utf-8") as f:
-                f.write(_url)
+            tmp = BRIDGE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"url": _url, "token": _token, "pid": os.getpid()}, f)
+            if os.name != "nt":
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
+            os.replace(tmp, BRIDGE_FILE)
         except OSError:
             pass
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -545,39 +654,59 @@ def start_server(log=lambda m: None, port=None, notify=None, write_url=True):
 
 
 def stop_server():
-    global _server, _store, _url
+    global _server, _store, _url, _token
+    old_token = _token
     if _server:
         _server.shutdown()
         _server.server_close()
-    _server = _store = _url = None
+    _server = _store = _url = _token = None
+    try:
+        if os.path.exists(BRIDGE_FILE):
+            with open(BRIDGE_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("token") == old_token:
+                os.remove(BRIDGE_FILE)
+    except (OSError, ValueError):
+        pass
 
 
 def store():
     return _store
 
 
-def daemon_url():
-    explicit = os.environ.get("TALKDIVE_AGENT_URL")
-    if explicit:
-        return explicit.rstrip("/")
+def bridge_token():
+    return _token
+
+
+def _read_bridge_info():
+    """Return (url, token) for the running bridge, or (None, None) if Talkdive is not running."""
+    env_url = os.environ.get("TALKDIVE_AGENT_URL")
+    env_tok = os.environ.get("TALKDIVE_AGENT_TOKEN")
+    if env_url and env_tok:
+        return env_url.rstrip("/"), env_tok
     try:
-        with open(URL_FILE, encoding="utf-8") as f:
-            u = f.read().strip()
-        if re.fullmatch(r"http://127\.0\.0\.1:\d{2,5}", u):
-            return u
-    except OSError:
+        with open(BRIDGE_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        u = str(data.get("url") or "").strip()
+        tok = str(data.get("token") or "").strip()
+        if re.fullmatch(r"http://127\.0\.0\.1:\d{2,5}", u) and tok:
+            return u, tok
+    except (OSError, ValueError):
         pass
-    return f"http://127.0.0.1:{DEFAULT_PORT}"
+    return None, None
 
 
-# ---- hook adapter (fail-open CLI invoked by Claude Code / Codex / Cursor)
+# ---- hook adapter (fail-open, fast CLI invoked by Claude Code / Codex / Cursor)
 
-def _post(url, payload, timeout):
+def _post(url, payload, timeout, token=None):
     parts = urlsplit(url)
     body = json.dumps(payload).encode("utf-8")
-    conn = http.client.HTTPConnection(parts.hostname or "127.0.0.1", parts.port or DEFAULT_PORT, timeout=timeout)
+    conn = http.client.HTTPConnection(parts.hostname or "127.0.0.1", parts.port or 8789, timeout=timeout)
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["X-Talkdive-Token"] = token
     try:
-        conn.request("POST", parts.path or "/", body=body, headers={"Content-Type": "application/json"})
+        conn.request("POST", parts.path or "/", body=body, headers=headers)
         resp = conn.getresponse()
         return json.loads(resp.read().decode("utf-8", "replace"))
     finally:
@@ -594,7 +723,8 @@ def normalize_hook_payload(source, event, raw):
     """Map Claude Code, Codex, or Cursor hook stdin JSON onto one normalized dict."""
     raw = raw if isinstance(raw, dict) else {}
     sid = raw.get("session_id") or raw.get("conversation_id") or raw.get("thread_id") or "default"
-    cwd = raw.get("cwd") or raw.get("workspace") or raw.get("workspace_roots", [None])[0] if isinstance(raw.get("workspace_roots"), list) else raw.get("cwd")
+    ws = raw.get("workspace_roots")
+    cwd = raw.get("cwd") or raw.get("workspace") or (ws[0] if isinstance(ws, list) and ws else None)
     tool_name = raw.get("tool_name") or raw.get("tool") or ("Bash" if "command" in raw else "")
     tool_input = raw.get("tool_input") if isinstance(raw.get("tool_input"), dict) else (
         {"command": raw["command"]} if isinstance(raw.get("command"), str) else {}
@@ -616,67 +746,86 @@ def normalize_hook_payload(source, event, raw):
 
 
 def format_permission_reply(source, decision):
-    """Format an allow/deny decision for Claude Code or Codex hook stdout."""
+    """Format an allow/deny decision for Claude Code or Codex PermissionRequest hook stdout."""
     if decision not in ("allow", "deny"):
         return None
-    if source == "claude":
+    if source in ("claude", "codex"):
+        dec = {"behavior": decision}
+        if decision == "deny":
+            dec["message"] = "Denied by user via Talkdive."
         return {"hookSpecificOutput": {
             "hookEventName": "PermissionRequest",
-            "decision": {"behavior": decision},
+            "decision": dec,
         }}
-    if source == "codex":
-        return {"decision": decision}
     return None
 
 
 def run_hook(source, event):
-    """Read stdin JSON, forward to local Talkdive bridge, emit decision if gated. Always exits 0."""
+    """Read stdin JSON, forward to local Talkdive bridge, emit decision if gated. Always exits 0 fast."""
+    base, tok = _read_bridge_info()
+    if not base or not tok:
+        return  # Talkdive is not running: exit 0 immediately without waiting on sockets.
     try:
         raw_text = sys.stdin.read() if not sys.stdin.isatty() else ""
         raw = json.loads(raw_text) if raw_text.strip() else {}
     except Exception:
         raw = {}
     payload = normalize_hook_payload(source, event, raw)
-    base = daemon_url()
     try:
         if event == "PermissionRequest" and source in ("claude", "codex"):
-            res = _post(base + "/permission", payload, timeout=1750)
+            res = _post(base + "/permission", payload, timeout=1750, token=tok)
             reply = format_permission_reply(source, res.get("decision"))
             if reply:
                 sys.stdout.write(json.dumps(reply) + "\n")
                 sys.stdout.flush()
         else:
-            _post(base + "/event", payload, timeout=1.5)
+            _post(base + "/event", payload, timeout=0.4, token=tok)
     except Exception:
         pass  # Fail open: never block or crash the host coding agent.
 
 
-# ---- idempotent hook installer (pure merge + disk wrapper)
+# ---- idempotent hook installer (Windows-safe args/paths + backup + strict JSON safety)
 
-def is_ours_command(command):
+def is_ours_command(command, args=None):
     s = str(command or "")
-    return MARKER in s and " hook " in s
+    if MARKER in s and " hook " in s:
+        return True
+    if isinstance(args, list):
+        joined = " ".join(str(a) for a in args)
+        return MARKER in joined and "hook" in args
+    return False
 
 
 def is_ours_handler(handler):
     if not isinstance(handler, dict):
         return False
     if isinstance(handler.get("command"), str) and not isinstance(handler.get("hooks"), list):
-        return is_ours_command(handler["command"])
+        return is_ours_command(handler["command"], handler.get("args"))
     hooks = handler.get("hooks")
-    return isinstance(hooks, list) and bool(hooks) and all(is_ours_command(h.get("command") if isinstance(h, dict) else "") for h in hooks)
+    return (isinstance(hooks, list) and bool(hooks) and
+            all(isinstance(h, dict) and is_ours_command(h.get("command"), h.get("args")) for h in hooks))
 
 
-def _quote(path):
-    return f'"{path}"' if " " in path else path
+def _posix_path(path):
+    """Forward slashes survive Git Bash, PowerShell, cmd, and macOS/Linux shells alike."""
+    return str(path).replace("\\", "/")
+
+
+def _quote_cmd(path):
+    p = _posix_path(path)
+    return f'"{p}"'
 
 
 def hook_command(python_exe, script_path, source, event):
-    return f"{_quote(python_exe)} {_quote(script_path)} hook {source} {event}"
+    return f"{_quote_cmd(python_exe)} {_quote_cmd(script_path)} hook {source} {event}"
 
 
 def claude_hook_entries(python_exe, script_path):
-    cmd = lambda ev, to=10: {"type": "command", "command": hook_command(python_exe, script_path, "claude", ev), "timeout": to}
+    # Use `command` + `args` (no shell parsing needed; works cleanly in Git Bash, PowerShell, and macOS).
+    py, sc = _posix_path(python_exe), _posix_path(script_path)
+    cmd = lambda ev, to=10: {
+        "type": "command", "command": py, "args": [sc, "hook", "claude", ev], "timeout": to,
+    }
     return {
         "UserPromptSubmit": [{"hooks": [cmd("UserPromptSubmit")]}],
         "PreToolUse": [{"matcher": "*", "hooks": [cmd("PreToolUse")]}],
@@ -703,6 +852,7 @@ def codex_hook_entries(python_exe, script_path):
 
 
 def cursor_hook_entries(python_exe, script_path):
+    # Status and completion events only (Cursor does not expose a PermissionRequest approval hook).
     c = lambda ev: {"command": hook_command(python_exe, script_path, "cursor", ev)}
     return {ev: [c(ev)] for ev in (
         "beforeSubmitPrompt", "beforeShellExecution", "beforeMCPExecution",
@@ -759,16 +909,36 @@ def _targets(home=None):
     }
 
 
-def _read_json_file(path):
-    try:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
+def _read_json_file(path, strict=True):
+    """Read a JSON config file (supporting UTF-8 BOM). Raises ValueError on invalid JSON if strict."""
+    if not os.path.exists(path):
         return {}
+    with open(path, encoding="utf-8-sig") as f:
+        raw = f.read()
+    if not raw.strip():
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError as e:
+        if strict:
+            raise ValueError(f"Refusing to overwrite {path}: invalid JSON ({e}). Fix the file first.") from e
+        return {}
+    if not isinstance(data, dict):
+        if strict:
+            raise ValueError(f"Refusing to overwrite {path}: top-level JSON must be an object.")
+        return {}
+    return data
 
 
 def _write_json_file(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    if os.path.exists(path):
+        bak = path + ".talkdive.bak"
+        try:
+            with open(path, "rb") as src, open(bak, "wb") as dst:
+                dst.write(src.read())
+        except OSError:
+            pass
     tmp = path + ".talkdive.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
@@ -785,7 +955,7 @@ def install_hooks(only=None, home=None):
             continue
         if not os.path.isdir(os.path.dirname(path)) and not only:
             continue
-        cfg = _read_json_file(path)
+        cfg = _read_json_file(path, strict=True)
         if name == "cursor" and "version" not in cfg:
             cfg["version"] = 1
         _write_json_file(path, merge_hooks(cfg, builder(py, script)))
@@ -798,7 +968,7 @@ def uninstall_hooks(only=None, home=None):
     for name, (path, _) in _targets(home).items():
         if only and name not in only or not os.path.exists(path):
             continue
-        _write_json_file(path, strip_our_hooks(_read_json_file(path)))
+        _write_json_file(path, strip_our_hooks(_read_json_file(path, strict=True)))
         done[name] = path
     return done
 
@@ -806,7 +976,7 @@ def uninstall_hooks(only=None, home=None):
 def hook_status(home=None):
     out = {}
     for name, (path, _) in _targets(home).items():
-        cfg = _read_json_file(path) if os.path.exists(path) else {}
+        cfg = _read_json_file(path, strict=False) if os.path.exists(path) else {}
         hooks = cfg.get("hooks") if isinstance(cfg.get("hooks"), dict) else {}
         installed = any(is_ours_handler(h) for hs in hooks.values() if isinstance(hs, list) for h in hs)
         out[name] = {"path": path, "dir_exists": os.path.isdir(os.path.dirname(path)), "installed": installed}

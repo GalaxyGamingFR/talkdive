@@ -22,8 +22,8 @@ MODEL, EFFORT = settings.get("model") or "claude-sonnet-5-6", "low"
 QUICK = settings.get("quick_model") or "claude-haiku-5-5"  # answers in half the time, for requests that are simple(); it hands over what it can't do
 API_MODEL = settings.get("api_model") or "claude-sonnet-4-6"
 API_QUICK = settings.get("api_quick_model") or "claude-haiku-4-5"
-GEMINI_MODEL = settings.get("gemini_model") or "gemini-2.5-flash"
-GEMINI_QUICK = settings.get("gemini_quick_model") or "gemini-2.5-flash-lite"
+GEMINI_MODEL = settings.get("gemini_model") or "gemini-3.5-flash"
+GEMINI_QUICK = settings.get("gemini_quick_model") or "gemini-3.5-flash-lite"
 MEMORY = 3600          # a session this recently used is continued, so "it" and "that" still make sense
 RATE = 16000
 sound = system.beep
@@ -65,9 +65,20 @@ OPEN = re.compile(r"^(?:can you |could you |please )*(?:open|launch|start)(?: up
 AGENT_ALLOW = re.compile(r"^(?:(?:yes|yeah|ok|okay|please)\s+)*(?:allow|approve)(?: (?:it|that|this|them|the command|the request))?(?: please| now)?$", re.I)
 AGENT_DENY = re.compile(r"^(?:(?:no|please)\s+)*(?:deny|reject|block|refuse|don'?t allow)(?: (?:it|that|this|them|the command|the request))?(?: please| now)?$", re.I)
 AGENT_STATUS = re.compile(r"^(?:(?:can you |please )*(?:check |show |tell me )?(?:my )?(?:coding )?agents?(?: status)?|what are my agents doing|are any agents waiting|any agents? (?:running|waiting|done))$", re.I)
-CLAUDE_USAGE = re.compile(r"^(?:(?:can you |please )*(?:check |show |what'?s |what is )?(?:my )?claude (?:usage|limits?|quota)|how much claude (?:usage|quota|limit) (?:do i have|is) left)$", re.I)
-DICTATE = re.compile(r"^(?:(?:can you |please )*(?:dictate|write out|type out)\s+)(.+)$", re.I)
+CLAUDE_USAGE = re.compile(r"^(?:(?:can you |please )*(?:check |show |what'?s |what is )?(?:my )?(?:claude|cloud|clawd) (?:usage|limits?|quota)|how much (?:claude|cloud|clawd) (?:usage|quota|limit) (?:do i have|is) left)$", re.I)
+DICTATE = re.compile(r"^(?:(?:can you |please )*(?:dictate|write out|type out)\b[\s,:;.-]+)(.+)$", re.I)
 LAST_DICTATION = re.compile(r"^(?:(?:can you |please )*(?:paste |insert |retype )?(?:my )?last dictation)$", re.I)
+
+
+def local_command(words):
+    """Commands handled locally in run() without calling the AI model (must never be guessed early)."""
+    clean = str(words or "").strip(" .!?")
+    if not clean:
+        return False
+    if any(p.match(clean) for p in (DICTATE, LAST_DICTATION, AGENT_STATUS, CLAUDE_USAGE)):
+        return True
+    st = agents.store()
+    return bool(st and st.has_pending() and (AGENT_ALLOW.fullmatch(clean) or AGENT_DENY.fullmatch(clean)))
 
 
 # Not for the quick model: what needs thought or taste, or does something to other people, money or files.
@@ -216,7 +227,7 @@ class Recording:
             return words
         # People pause and restart in the middle of sentences, so leave room for that. Opening an app is safe at once.
         whole = self.text.rstrip().endswith((".", "?", "!"))
-        enough = (0.6 if orders.match(words) else 3.0 if LONG.search(words) else 2.0 if OPEN_ENDED.search(words) or not whole
+        enough = (0.6 if orders.match(words) or local_command(words) else 3.0 if LONG.search(words) else 2.0 if OPEN_ENDED.search(words) or not whole
                   else 0.6 if OPEN.match(words) else 1.0)
         return words if self.quiet > enough - 0.01 else None
 
@@ -225,7 +236,7 @@ class Recording:
         if self.text is None or self.given or self.leave or not self.text.rstrip().endswith((".", "?", "!")):
             return None
         words = request(self.text)
-        if len(words.split()) < 2 or any(p.search(words) for p in (NOISE, STOP, OPEN, LONG, OPEN_ENDED)) or orders.match(words):
+        if len(words.split()) < 2 or any(p.search(words) for p in (NOISE, STOP, OPEN, LONG, OPEN_ENDED)) or orders.match(words) or local_command(words):
             return None
         return words
 
@@ -739,7 +750,7 @@ class Brain:
         if failed:
             self.log("hey Jarvis failed: " + str(m.get("result"))[:300])
         if not os.path.exists(pc.STOP):
-            self.say(agents.spoken_error(m.get("result")) if failed else text)
+            self.say(agents.spoken_error(m.get("result"), provider=self.backend) if failed else text)
 
     def talk(self, text):
         """Speak in the middle of the work, only while it watches live. Watching goes on meanwhile."""

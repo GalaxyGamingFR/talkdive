@@ -16,6 +16,10 @@ if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/HeyClaude.py" ]; then
 elif [ -f "./HeyClaude.py" ]; then
   ROOT="$(pwd)"
 else
+  if ! command -v git >/dev/null 2>&1; then
+    echo "Git is required. Install Xcode Command Line Tools: xcode-select --install" >&2
+    exit 1
+  fi
   ROOT="$(pwd)/talkdive"
   if [ ! -d "$ROOT" ]; then
     echo "Cloning Talkdive into $ROOT ..."
@@ -50,4 +54,9 @@ echo "Installing Python dependencies..."
 venv/bin/python -m pip install --upgrade pip -q
 venv/bin/pip install -r requirements.txt
 
-venv/bin/python install.py "$@"
+# When piped (`curl ... | bash`), stdin is EOF; attach /dev/tty so interactive prompts work.
+if [ ! -t 0 ] && [ -r /dev/tty ]; then
+  venv/bin/python install.py "$@" </dev/tty
+else
+  venv/bin/python install.py "$@"
+fi

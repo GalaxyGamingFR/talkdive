@@ -1,7 +1,7 @@
-"""Live video for Claude: records the screen into memory and turns any stretch of it into one timed filmstrip.
+"""Live screen recording into memory: turns any stretch into a timed filmstrip (Claude) or native MP4 / frames (Gemini).
 
-Claude takes no video, but reads a grid of frames with times on it in about a second (faster and more
-exact than sending real video to Gemini). Nothing is written to disk.
+Nothing is written to disk. Claude receives a 480 px tiled JPEG filmstrip; Gemini receives an in-memory MP4
+clip (via ffmpeg when installed) or chronological 480 px JPEG frames.
 """
 import base64, collections, io, shutil, subprocess, threading, time
 import numpy as np
