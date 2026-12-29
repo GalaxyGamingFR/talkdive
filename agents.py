@@ -133,6 +133,8 @@ def format_usage(parsed, now=None):
     """One short spoken sentence describing Claude plan limits."""
     if not isinstance(parsed, dict) or "usage" not in parsed:
         reason = (parsed or {}).get("unavailable", "unknown")
+        if reason == "api_key_mode":
+            return "You're using an Anthropic API key, so there are no subscription window limits."
         if reason == "not_logged_in":
             return "Claude isn't signed in to a subscription account."
         if reason == "no_limits":

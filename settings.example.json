@@ -1,7 +1,13 @@
 {
+  "auth_mode": "auto",
   "claude": "~/.local/bin/claude.exe",
   "claude_config_dir": null,
+  "anthropic_api_key": null,
+  "anthropic_base_url": null,
+  "api_model": "claude-sonnet-4-6",
+  "api_quick_model": "claude-haiku-4-5",
   "elevenlabs_env": ".env",
+  "elevenlabs_api_key": null,
   "local_voice": "m1",
   "tts_speed": 1.1,
   "tts_lang": "en",

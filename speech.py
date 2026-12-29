@@ -42,14 +42,7 @@ def log(text):
 
 
 def key():
-    if os.environ.get("ELEVENLABS_API_KEY"):
-        return os.environ["ELEVENLABS_API_KEY"]
-    try:
-        with open(KEYS, encoding="utf-8-sig") as f:
-            found = re.search(r"^\s*ELEVENLABS_API_KEY\s*=\s*[\"']?([^\s\"']+)", f.read(), re.M)
-        return found[1] if found else None
-    except OSError:
-        return None
+    return settings.secret("ELEVENLABS_API_KEY", "elevenlabs_api_key", env_path=KEYS, include_environ=True)
 
 
 def connect():

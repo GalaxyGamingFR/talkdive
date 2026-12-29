@@ -5,8 +5,12 @@
 - `restart.ps1`: the only way to restart the listener on Windows. It sets up the scheduled task `HeyClaude`, which starts the
   listener and brings it back within a minute if it dies. `restart.ps1 -Off` turns it off. Never start `HeyClaude.py` from an
   agent's shell. In the log, "started" with no "exited" after it means it was killed; errors are in `HeyClaude.err.log`.
+- `install.py` / `install.ps1` / `install.sh`: one-command setup wizard (venv, models, Claude subscription or Anthropic API key,
+  optional ElevenLabs key, agent hooks) and `install.py --check` health checker.
+- `api_brain.py`: pure-stdlib streaming Anthropic Messages API backend used when `ANTHROPIC_API_KEY` is configured (`auth_mode: "api_key"`
+  or `.env`/`settings.json`), so Talkdive works without Claude Code CLI installed.
 - `Jarvis.py`: the live session. Records requests, does the simple ones itself, and sends the rest to a warm
-  `claude -p` process on the subscription. Never add `--bare` (it needs an API key).
+  `claude -p` process on the subscription (or `api_brain.DirectSession` in API key mode). Never add `--bare` (it needs an API key).
 - `lines.py`: how Claude writes its steps (`> click 640 300`). `Brain.read` cuts them out of the answer while it arrives and
   `Brain.work` carries them out meanwhile.
 - `orders.py`: requests that need no Claude ("scroll down", "next tab", "click Settings"). Only what does no harm if misheard.

@@ -11,15 +11,17 @@ listens. It takes one request, unmutes at once, and needs "hey Jarvis" again for
 """
 import json, os, queue, re, subprocess, sys, threading, time, uuid
 import numpy as np
-import agents, callcheck, dictate, lines, orders, overlay, pc, reel, settings, speech, system, tools
+import agents, api_brain, callcheck, dictate, lines, orders, overlay, pc, reel, settings, speech, system, tools
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _V3 = os.path.join(HERE, "model-parakeet-v3")
 BIG = settings.path("asr_model") or (_V3 if os.path.exists(os.path.join(_V3, "tokens.txt")) else os.path.join(HERE, "model-parakeet"))
 CLAUDE = settings.path("claude", system.CLAUDE)
 ACCOUNT = settings.path("claude_config_dir")  # another signed-in Claude Code account, or None for the usual one
-MODEL, EFFORT = "claude-sonnet-5-6", "low"
-QUICK = "claude-haiku-5-5"  # answers in half the time, for requests that are simple(); it hands over what it can't do
+MODEL, EFFORT = settings.get("model") or "claude-sonnet-5-6", "low"
+QUICK = settings.get("quick_model") or "claude-haiku-5-5"  # answers in half the time, for requests that are simple(); it hands over what it can't do
+API_MODEL = settings.get("api_model") or "claude-sonnet-4-6"
+API_QUICK = settings.get("api_quick_model") or "claude-haiku-4-5"
 MEMORY = 3600          # a session this recently used is continued, so "it" and "that" still make sense
 RATE = 16000
 sound = system.beep
@@ -306,8 +308,21 @@ class Brain:
         self.model, self.ids = None, set()
         self.question = 0.0    # when it last asked the user something, 0 if it said something else since
         self.reel, self.live = None, False
+        self.api = None        # api_brain.DirectSession when using an Anthropic API key directly
         self._controls = {}    # request_id -> (Event, [response])
         self.lock, self.state, self.hands = threading.Lock(), threading.RLock(), threading.Lock()
+
+    def _resolve_api_key(self):
+        """Return an Anthropic API key if Talkdive should run directly on the Messages API."""
+        mode = str(settings.get("auth_mode") or "auto").lower()
+        if mode == "subscription":
+            return None
+        key = settings.anthropic_api_key(include_environ=(mode == "api_key"))
+        if key:
+            return key
+        if mode == "auto" and (not CLAUDE or not os.path.exists(CLAUDE)):
+            return settings.anthropic_api_key(include_environ=True)
+        return None
 
     @property
     def held(self):
@@ -317,6 +332,18 @@ class Brain:
     def warm(self):
         """Start the session if needed. Called as soon as "hey Jarvis" is heard."""
         with self.lock:
+            api_key = self._resolve_api_key()
+            if api_key:
+                if self.api is None:
+                    self.api = api_brain.DirectSession(
+                        api_key,
+                        base_url=settings.anthropic_base_url(),
+                        system_prompt=settings.prompt,
+                        log=self.log,
+                    )
+                    self.model = API_MODEL
+                    self.log("hey Jarvis: using Anthropic Messages API key")
+                return
             if self.proc and self.proc.poll() is None:
                 return
             env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC"))}
@@ -346,13 +373,17 @@ class Brain:
         self.proc.stdin.flush()
 
     def control(self, **request):
+        if self.api is not None:
+            if request.get("subtype") == "interrupt":
+                self.api.abort()
+            return None
         rid = str(uuid.uuid4())
         self.write({"type": "control_request", "request_id": rid, "request": request})
         return rid
 
     def ask_control(self, timeout=8, **request):
         """Send a control_request to the warm Claude session and wait for its control_response."""
-        if not self.proc or self.proc.poll() is not None:
+        if self.api is not None or not self.proc or self.proc.poll() is not None:
             return None
         rid = str(uuid.uuid4())
         done, box = threading.Event(), [None]
@@ -370,12 +401,22 @@ class Brain:
 
     def usage(self):
         """Query Claude subscription limits without spending tokens."""
+        if self._resolve_api_key():
+            return {"unavailable": "api_key_mode"}
         resp = self.ask_control(timeout=8, subtype="get_usage")
         if isinstance(resp, dict):
             return agents.parse_claude_usage(resp)
         return agents.probe_claude_usage(CLAUDE, ACCOUNT)
 
+    def _model_for(self, fast=False):
+        if self.api is not None:
+            return API_QUICK if fast else API_MODEL
+        return QUICK if fast else MODEL
+
     def use(self, model):
+        if self.api is not None:
+            self.model = model
+            return
         if model != self.model:
             self.model = model
             self.control(subtype="set_model", model=model)
@@ -384,6 +425,9 @@ class Brain:
         turn.id, turn.ended, turn.cutter = str(uuid.uuid4()), False, lines.Cutter()
         turn.answers += 1
         self.ids.add(turn.id)
+        if self.api is not None:
+            background(self.api.stream_turn, turn, content, self.model)
+            return
         self.write({"type": "user", "uuid": turn.id, "message": {"role": "user", "content": content}})
 
     # ---- requests
@@ -413,7 +457,7 @@ class Brain:
             pc.save(guess="no")  # tools.py refuses what it was holding back
         if turn:
             self.kill(turn)
-            if not turn.ended and self.proc and self.proc.poll() is None:
+            if not turn.ended and (self.api is not None or (self.proc and self.proc.poll() is None)):
                 self.control(subtype="interrupt")
 
     def kill(self, turn):
@@ -474,7 +518,7 @@ class Brain:
             self.busy, self.used, self.asked = True, time.time(), turn.asked
             if not hold:
                 turn.go.set()
-        self.use(QUICK if simple(words) else MODEL)
+        self.use(self._model_for(fast=simple(words)))
         self.send(turn, content)
         background(self.work, turn)
 
@@ -507,7 +551,7 @@ class Brain:
             self.question = 0.0
         if was and turn and not turn.dead:
             self.kill(turn)
-            if not turn.ended and self.proc.poll() is None:
+            if not turn.ended and (self.api is not None or (self.proc and self.proc.poll() is None)):
                 self.control(subtype="interrupt")
 
     # ---- what Claude writes
@@ -627,7 +671,7 @@ class Brain:
                     return {"is_error": True, "result": "too many steps"}
                 turn.fails += steps.error
                 if look == "think" or turn.fails > 1 or turn.answers > 3 or later and not simple(later[0]):
-                    self.use(MODEL)
+                    self.use(self._model_for(fast=False))
                 try:
                     content = [as_sent(c) for c in steps.report()]
                 except OSError as e:  # locked screen
@@ -651,9 +695,10 @@ class Brain:
                 self.off, text = True, ""
             self.question = now if ASKED.search(text) else 0.0
             self.busy, self.used, self.live = False, now, False
+        model_tag = self.model.split("-")[1] if self.model and "-" in self.model else (self.model or "claude")
         self.log(f"hey Jarvis: finished in {now - turn.asked:.1f} s, {now - self.quiet_since:.1f} s after the last word"
                  + (f", first step {turn.first - self.quiet_since:.1f} s after it" if turn.first else "")
-                 + f" ({len(turn.done)} steps, {turn.answers} answers, {self.model.split('-')[1]})")
+                 + f" ({len(turn.done)} steps, {turn.answers} answers, {model_tag})")
         if failed:
             self.log("hey Jarvis failed: " + str(m.get("result"))[:300])
         if not os.path.exists(pc.STOP):
@@ -682,6 +727,8 @@ class Brain:
         if self.proc and not self.busy and time.time() - self.used > 600:
             self.proc.stdin.close()
             self.proc = None
+        if self.api and not self.busy and time.time() - self.used > MEMORY:
+            self.api.messages.clear()
 
 
 def as_sent(part):

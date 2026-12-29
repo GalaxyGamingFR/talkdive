@@ -1,5 +1,5 @@
 """Your own settings, read from settings.json (not in the repo). settings.example.json shows every option."""
-import json, os, sys
+import json, os, re, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 try:
@@ -7,6 +7,17 @@ try:
         _own = json.load(_f)
 except FileNotFoundError:
     _own = {}
+
+
+def reload():
+    """Reload settings.json from disk."""
+    global _own
+    try:
+        with open(os.path.join(HERE, "settings.json"), encoding="utf-8-sig") as f:
+            _own = json.load(f)
+    except FileNotFoundError:
+        _own = {}
+    return _own
 
 
 def path(name, default=None):
@@ -17,6 +28,52 @@ def path(name, default=None):
 
 def get(name, default=None):
     return _own.get(name, default)
+
+
+def env_value(name, env_path=None):
+    """Read KEY=VALUE from a .env file in the repo (or custom path), or None."""
+    target = env_path or os.path.join(HERE, ".env")
+    try:
+        with open(target, encoding="utf-8-sig") as f:
+            found = re.search(rf"^\s*{re.escape(name)}\s*=\s*[\"']?([^\s\"'#]+)", f.read(), re.M)
+        return found[1] if found else None
+    except OSError:
+        return None
+
+
+def secret(env_name, setting_key=None, env_path=None, include_environ=True):
+    """Look up a key from settings.json, .env, or (optionally) process environment."""
+    if setting_key:
+        val = _own.get(setting_key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    from_file = env_value(env_name, env_path)
+    if from_file:
+        return from_file
+    if include_environ:
+        val = os.environ.get(env_name)
+        if val and val.strip():
+            return val.strip()
+    return None
+
+
+def anthropic_api_key(include_environ=None):
+    """Return configured Anthropic API key, respecting auth_mode.
+
+    In 'subscription' mode returns None.
+    In 'api_key' mode checks settings.json, .env, and process environment.
+    In 'auto' (default) checks settings.json and .env (and process env only if include_environ=True).
+    """
+    mode = str(_own.get("auth_mode") or "auto").lower()
+    if mode == "subscription":
+        return None
+    check_env = (mode == "api_key") if include_environ is None else include_environ
+    return secret("ANTHROPIC_API_KEY", "anthropic_api_key", include_environ=check_env)
+
+
+def anthropic_base_url():
+    """Optional custom Anthropic-compatible API base URL."""
+    return secret("ANTHROPIC_BASE_URL", "anthropic_base_url", include_environ=True)
 
 
 def prompt():

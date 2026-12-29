@@ -3,7 +3,7 @@ call/camera detection, Bluetooth mic avoidance, overlay cards, verified dictatio
 import json, os, queue, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import HeyClaude, Jarvis, agents, callcheck, dictate, overlay, pc, speech, system, tools
+import HeyClaude, Jarvis, agents, api_brain, callcheck, dictate, install, overlay, pc, speech, system, tools
 
 
 # 1. Error classification
@@ -265,3 +265,97 @@ if os.path.exists(os.path.join(Jarvis.HERE, "model-parakeet-v3", "tokens.txt")):
     print("parakeet-v3 live: ok")
 else:
     print("parakeet helpers: ok (v3 not downloaded in this env)")
+
+
+# 9. Direct Anthropic API backend (SSE streaming, tool use, auth_mode, installer helpers)
+import http.server, socketserver
+
+sse_samples = [
+    b"event: content_block_start\n",
+    b'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+    b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"> wait 0.1\\nDone!"}}\n\n',
+    b'data: {"type":"content_block_stop","index":0}\n\n',
+]
+parsed_evts = list(api_brain.parse_sse_lines(sse_samples))
+assert len(parsed_evts) == 3 and parsed_evts[1]["delta"]["text"] == "> wait 0.1\nDone!", parsed_evts
+
+class _FakeAnthropicServer(socketserver.TCPServer):
+    allow_reuse_address = True
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "127.0.0.1"
+        self.server_port = self.server_address[1]
+
+seen_requests = []
+
+class _FakeAnthropicHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode())
+        seen_requests.append((self.headers.get("x-api-key"), body))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        if len(seen_requests) == 1:
+            # First call: request the `draw` tool with empty items (safe no-op)
+            chunks = [
+                'data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"briefing","input":{}}}\n\n',
+                'data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}\n\n',
+                'data: {"type":"content_block_stop","index":0}\n\n',
+            ]
+        else:
+            # Second call: stream a > line + spoken reply
+            chunks = [
+                'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+                'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"> see\\nAll set!"}}\n\n',
+                'data: {"type":"content_block_stop","index":0}\n\n',
+            ]
+        for c in chunks:
+            self.wfile.write(c.encode())
+            self.wfile.flush()
+
+api_srv = _FakeAnthropicServer(("127.0.0.1", 0), _FakeAnthropicHandler)
+threading.Thread(target=api_srv.serve_forever, daemon=True).start()
+try:
+    base_url = f"http://127.0.0.1:{api_srv.server_address[1]}"
+    ds = api_brain.DirectSession("sk-ant-test-123", base_url=base_url, system_prompt="Be brief.")
+    turn = Jarvis.Turn("check briefing")
+    orig_brief = tools.CALLS["briefing"]
+    tools.CALLS["briefing"] = lambda: "Today looks clear."
+    orig_allowed = tools.allowed
+    tools.allowed = lambda: True
+    try:
+        ds.stream_turn(turn, [{"type": "text", "text": "check briefing"}], "claude-sonnet-4-6")
+    finally:
+        tools.CALLS["briefing"] = orig_brief
+        tools.allowed = orig_allowed
+
+    got = []
+    while not turn.items.empty():
+        got.append(turn.items.get_nowait())
+    assert seen_requests[0][0] == "sk-ant-test-123"
+    assert len(seen_requests) == 2, f"expected tool roundtrip, got {len(seen_requests)}"
+    assert any(k == "tool" and v == "briefing" for k, v in got), got
+    assert any(k == "line" and "> see" in v for k, v in got), got
+    assert any(k == "line" and "All set!" in v for k, v in got), got
+    assert got[-1][0] == "end" and not got[-1][1]["is_error"], got
+finally:
+    api_srv.shutdown()
+    api_srv.server_close()
+
+# Verify installer .env & settings.json helpers in temp dir
+tmp_dir = tempfile.mkdtemp()
+env_f = os.path.join(tmp_dir, ".env")
+set_f = os.path.join(tmp_dir, "settings.json")
+install.set_env_var("ANTHROPIC_API_KEY", "sk-ant-abc", env_f)
+install.set_env_var("ELEVENLABS_API_KEY", "el-123", env_f)
+install.set_env_var("ANTHROPIC_API_KEY", "sk-ant-xyz", env_f)
+assert Jarvis.settings.env_value("ANTHROPIC_API_KEY", env_f) == "sk-ant-xyz"
+assert Jarvis.settings.env_value("ELEVENLABS_API_KEY", env_f) == "el-123"
+cfg = install.update_settings({"auth_mode": "api_key", "local_voice": "m1"}, set_f)
+assert cfg["auth_mode"] == "api_key"
+cfg2 = install.update_settings({"anthropic_base_url": "https://example.com"}, set_f)
+assert cfg2["auth_mode"] == "api_key" and cfg2["anthropic_base_url"] == "https://example.com"
+assert "api key" in agents.format_usage({"unavailable": "api_key_mode"}).lower()
+print("api backend and installer helpers: ok")
