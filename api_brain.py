@@ -11,7 +11,7 @@ import lines, pc, settings, tools
 DEFAULT_BASE_URL = "https://api.anthropic.com"
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com"
 API_VERSION = "2023-06-01"
-MAX_TOKENS = 2048
+MAX_TOKENS = 4096
 MAX_HISTORY = 24  # messages kept in memory across follow-up turns
 
 
@@ -130,8 +130,28 @@ class DirectSession:
         self._conn = None
         self._aborted = threading.Event()
 
+    def _close_dangling_tool_uses(self):
+        """If the previous turn was aborted mid-tool, append synthetic cancelled tool_results so history stays valid."""
+        if not self.messages:
+            return
+        last = self.messages[-1]
+        if last.get("role") != "assistant" or not isinstance(last.get("content"), list):
+            return
+        tool_uses = [b for b in last["content"] if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id")]
+        if not tool_uses:
+            return
+        cancelled = [{
+            "type": "tool_result",
+            "tool_use_id": tu["id"],
+            "content": [{"type": "text", "text": "Cancelled by user."}],
+            "is_error": True,
+        } for tu in tool_uses]
+        self.messages.append({"role": "user", "content": cancelled})
+
     def abort(self):
         self._aborted.set()
+        with self.lock:
+            self._close_dangling_tool_uses()
         conn = self._conn
         if conn is not None:
             try:
@@ -161,6 +181,7 @@ class DirectSession:
         """Send user content and stream text lines + tool calls into turn.items."""
         self._aborted.clear()
         with self.lock:
+            self._close_dangling_tool_uses()
             self.messages.append({"role": "user", "content": content})
             self.messages = trim_anthropic_history(self.messages, MAX_HISTORY)
 
@@ -218,10 +239,18 @@ class DirectSession:
             # Execute requested tools synchronously (matching MCP behavior in tools.py)
             tool_results = []
             for tu in tool_uses:
+                if turn.dead or self._aborted.is_set():
+                    with self.lock:
+                        self._close_dangling_tool_uses()
+                    return
                 turn.in_tool = True
                 turn.items.put(("tool", tu["name"]))
                 res = tools.call(tu["name"], tu["input"])
                 turn.in_tool = False
+                if turn.dead or self._aborted.is_set():
+                    with self.lock:
+                        self._close_dangling_tool_uses()
+                    return
                 converted = []
                 for part in res["content"]:
                     if part.get("type") == "image":
@@ -238,7 +267,11 @@ class DirectSession:
                     "is_error": bool(res.get("isError")),
                 })
             with self.lock:
-                self.messages.append({"role": "user", "content": tool_results})
+                if turn.dead or self._aborted.is_set():
+                    self._close_dangling_tool_uses()
+                    return
+                if self.messages and self.messages[-1].get("role") == "assistant":
+                    self.messages.append({"role": "user", "content": tool_results})
 
         turn.ended = True
         turn.items.put(("end", {"is_error": True, "result": "too many tool calls"}))
@@ -382,8 +415,28 @@ class GeminiSession:
         self._conn = None
         self._aborted = threading.Event()
 
+    def _close_dangling_function_calls(self):
+        """If the previous turn was aborted mid-tool, append cancelled functionResponses so history stays valid."""
+        if not self.messages:
+            return
+        last = self.messages[-1]
+        if last.get("role") != "model":
+            return
+        fcs = [p["functionCall"] for p in last.get("parts") or [] if isinstance(p, dict) and "functionCall" in p]
+        if not fcs:
+            return
+        cancelled = []
+        for fc in fcs:
+            fr = {"name": fc.get("name", ""), "response": {"result": "Cancelled by user.", "is_error": True}}
+            if fc.get("id"):
+                fr["id"] = fc["id"]
+            cancelled.append({"functionResponse": fr})
+        self.messages.append({"role": "user", "parts": cancelled})
+
     def abort(self):
         self._aborted.set()
+        with self.lock:
+            self._close_dangling_function_calls()
         conn = self._conn
         if conn is not None:
             try:
@@ -412,6 +465,7 @@ class GeminiSession:
         """Send user content (text, screenshots, native MP4 videos) and stream into turn.items."""
         self._aborted.clear()
         with self.lock:
+            self._close_dangling_function_calls()
             self.messages.append({"role": "user", "parts": _to_gemini_parts(content)})
             self.messages = trim_gemini_history(self.messages, MAX_HISTORY)
 
@@ -466,10 +520,18 @@ class GeminiSession:
             response_parts = []
             extra_media = []
             for fc in fn_calls:
+                if turn.dead or self._aborted.is_set():
+                    with self.lock:
+                        self._close_dangling_function_calls()
+                    return
                 turn.in_tool = True
                 turn.items.put(("tool", fc["name"]))
                 res = tools.call(fc["name"], fc["args"])
                 turn.in_tool = False
+                if turn.dead or self._aborted.is_set():
+                    with self.lock:
+                        self._close_dangling_function_calls()
+                    return
                 texts = []
                 for part in res["content"]:
                     if part.get("type") == "text":
@@ -484,7 +546,11 @@ class GeminiSession:
                     fresp["id"] = fc["id"]
                 response_parts.append({"functionResponse": fresp})
             with self.lock:
-                self.messages.append({"role": "user", "parts": response_parts + extra_media})
+                if turn.dead or self._aborted.is_set():
+                    self._close_dangling_function_calls()
+                    return
+                if self.messages and self.messages[-1].get("role") == "model":
+                    self.messages.append({"role": "user", "parts": response_parts + extra_media})
 
         turn.ended = True
         turn.items.put(("end", {"is_error": True, "result": "too many tool calls"}))

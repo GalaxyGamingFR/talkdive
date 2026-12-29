@@ -21,6 +21,10 @@ Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" 
     Where-Object { $_.CommandLine -match 'HeyClaude\.py' } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
+# Remove stale bridge metadata so coding-agent hooks exit immediately while Talkdive is stopped.
+Remove-Item (Join-Path $PSScriptRoot 'agent-bridge.json') -Force -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $PSScriptRoot 'agent-url.txt') -Force -ErrorAction SilentlyContinue
+
 if ($Off) {
     'Listener off. Run restart.ps1 to turn it back on.'
 } else {

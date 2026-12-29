@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/GalaxyGamingFR/talkdive/main/instal
 
 The installer creates a local `venv`, downloads the on-device speech models (~810 MB total), lets you pick **Claude subscription**, **Anthropic API key**, or **Google Gemini API key**, optionally installs coding-agent hooks (opt-in, with automatic backups), and starts Talkdive.
 
-Already cloned? Run `.\install.ps1` (Windows) or `./install.sh` (macOS). Run `python install.py --check` anytime for a health check.
+Already cloned? Run `powershell -ExecutionPolicy Bypass -File .\install.ps1` (Windows) or `./install.sh` (macOS). Run `python install.py --check` anytime for a health check.
 
 ---
 
@@ -54,7 +54,7 @@ Pick during `install.py` or configure in `settings.json` / `.env`:
 | --- | --- | --- | --- |
 | **Claude Subscription** (`claude -p`) | Using an existing Pro/Max CLI login + zero-token usage check | Install [Claude Code](https://claude.ai/code) + `claude auth login` | 480 px tiled JPEG filmstrips (`reel.strip`) |
 | **Anthropic API Key** (`api_brain.py`) | Pay-as-you-go without installing Claude Code; supports custom `ANTHROPIC_BASE_URL` | `ANTHROPIC_API_KEY=sk-ant-...` in `.env` | 480 px tiled JPEG filmstrips + prompt caching |
-| **Google Gemini API Key** (`api_brain.py`) | Fast Gemini 3.5 Flash (`gemini-3.5-flash` / `gemini-3.5-flash-lite`) + native video input | `GEMINI_API_KEY=...` in `.env` (from [AI Studio](https://aistudio.google.com)) | In-memory 480 px MP4 clip (when `ffmpeg` is installed) or chronological JPEG frames |
+| **Google Gemini API Key** (`api_brain.py`) | Fast Gemini 3.6 Flash (`gemini-3.6-flash` / `gemini-3.5-flash-lite`) + native video input | `GEMINI_API_KEY=...` in `.env` (from [AI Studio](https://aistudio.google.com)) | In-memory 480 px MP4 clip (when `ffmpeg` is installed) or chronological JPEG frames |
 
 > **Gemini free-tier privacy note:** Under [Google's Gemini API Terms](https://aistudio.google.com/docs/terms), content sent on the free tier may be used to improve Google products and read by human reviewers. Because Talkdive sends screenshots of your desktop, use a **paid** Gemini API billing tier (or Claude) if your screen contains private or work data.
 
@@ -74,7 +74,7 @@ venv/bin/python agents.py uninstall   # cleanly removes only Talkdive's entries
 
 *(On Windows, use `venv\Scripts\python.exe`.)*
 
-- **Claude Code:** full voice Allow/Deny on `PermissionRequest` (using Windows-safe `command` + `args` hooks) + status/completion alerts.
+- **Claude Code (2.1.139+):** full voice Allow/Deny on `PermissionRequest` (using Windows-safe `command` + `args` hooks) + status/completion alerts.
 - **Codex:** voice Allow/Deny on `PermissionRequest` via `hookSpecificOutput` + status/completion alerts. Note: Codex requires you to trust new hooks in `~/.codex/hooks.json` before they fire.
 - **Cursor:** live status and completion alerts (`agent status`, completion cards, optional spoken readback). Cursor does not expose a `PermissionRequest` approval hook.
 - **Security & reliability:**
@@ -89,13 +89,13 @@ venv/bin/python agents.py uninstall   # cleanly removes only Talkdive's entries
 
 - **Discord push-to-mute:** Bind `F24` (Windows) or `F20` (Mac) to push-to-mute in Discord so friends don't hear you talking to Jarvis. During an active call or webcam session (`callcheck.py`), Talkdive takes one request and unmutes immediately after.
 - **T3 Code dictation & agent threads:** Say *"Hey Claude"* / *"Bye Claude"* to dictate into T3 Code, or ask Jarvis to start/message T3 Code threads. On Windows, compile the optional mute helper with `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:winexe DictationMute.cs`.
-- **Personal context & custom dictionary:** Copy `settings.example.json` to `settings.json` for custom app aliases, voices, models, and a `"dictionary"` map (e.g. `{"pie test": "pytest"}`) that fixes misheard jargon or expands snippets during dictation. Add `JARVIS.local.md` for your name, projects, and vocabulary.
+- **Personal context & custom dictionary:** Edit `settings.json` (using `settings.example.json` as a reference — don't overwrite the choices `install.py` wrote) for custom app aliases, voices, models, and a `"dictionary"` map (e.g. `{"pie test": "pytest"}`) that fixes misheard jargon or expands snippets during dictation. Add `JARVIS.local.md` for your name, projects, and vocabulary.
 
 ---
 
 ## Uninstall / Stop
 
-- **Windows:** run `.\restart.ps1 -Off` in PowerShell to stop the listener and disable the `HeyClaude` scheduled task (which otherwise restarts it every minute).
+- **Windows:** run `powershell -ExecutionPolicy Bypass -File .\restart.ps1 -Off` in PowerShell to stop the listener and disable the `HeyClaude` scheduled task (which otherwise restarts it every minute).
 - **Remove coding-agent hooks:** run `venv\Scripts\python.exe agents.py uninstall` (Windows) or `venv/bin/python agents.py uninstall` (macOS).
 - Delete the Talkdive folder.
 

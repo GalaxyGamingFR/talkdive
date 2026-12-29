@@ -13,7 +13,7 @@ cards and can be answered by voice ("allow", "deny") without switching windows. 
 provide live status and completion notifications. If Talkdive is not running, every hook exits 0
 quickly with no output so the host agent falls back to its own prompt.
 """
-import hashlib, hmac, http.client, http.server, json, os, re, secrets, socketserver, subprocess, sys, threading, time
+import atexit, hashlib, hmac, http.client, http.server, json, os, re, secrets, socketserver, subprocess, sys, threading, time
 from urllib.parse import urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -46,17 +46,27 @@ def _default_port():
 
 HIGH_RISK = re.compile(
     r"(?:"
+    # rm with recursive + force in any order (short or long flags)
     r"\brm\b(?=[^\n;&|]*(?:\s-[a-z]*r|\s--recursive\b))(?=[^\n;&|]*(?:\s-[a-z]*f|\s--force\b))"
-    r"|\bgit\s+push\b[^\n;&|]*(?:\s-f\b|\s--force(?:-with-lease)?\b)"
-    r"|\bgit\s+reset\s+--hard\b"
-    r"|\bgit\s+clean\b[^\n;&|]*\s-[a-z]*f"
-    r"|\bremove-item\b(?=[^\n;&|]*-recurse\b)(?=[^\n;&|]*-force\b)"
+    # git push (even after `git -C /path ...`) with -f, -uf, --force, --force-with-lease, or +refspec
+    r"|\bgit\b[^\n;&|]*\bpush\b[^\n;&|]*(?:\s-[a-z]*f[a-z]*\b|\s--force(?:-with-lease)?\b|\s\+[^\s]+)"
+    # git reset ... --hard (any order of args)
+    r"|\bgit\b[^\n;&|]*\breset\b[^\n;&|]*\s--hard\b"
+    # git clean with -f (e.g. -fdx) or --force
+    r"|\bgit\b[^\n;&|]*\bclean\b[^\n;&|]*(?:\s-[a-z]*f[a-z]*\b|\s--force\b)"
+    # PowerShell Remove-Item / ri / del / erase / rm with -r/-re/-recurse and -f/-fo/-force in any order
+    r"|\b(?:remove-item|ri|rm|del|erase)\b(?=[^\n;&|]*\s-(?:r|re|rec|recu|recur|recurs|recurse)\b)(?=[^\n;&|]*\s-(?:f|fo|for|forc|force)\b)"
+    # Windows cmd del/erase/rd/rmdir destructive switches
     r"|\b(?:del|erase)\b[^\n;&|]*(?:/[a-z]*f\b|(?=[^\n;&|]*/[a-z]*q\b)(?=[^\n;&|]*/[a-z]*s\b))"
     r"|\b(?:rd|rmdir)\b[^\n;&|]*/[a-z]*s\b"
+    # Remote script execution (curl/wget | sh, bash <(curl ...), irm/iwr | iex)
+    r"|\b(?:curl|wget)\b[^\n]*\|\s*(?:ba|z|da)?sh\b"
+    r"|\b(?:ba|z|da)?sh\b[^\n]*<\(\s*(?:curl|wget)\b"
+    r"|\b(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b[^\n]*\|\s*(?:iex|invoke-expression)\b"
+    # Privilege escalation, DB drops, disk wipes, hook bypass
     r"|\bsudo\b"
     r"|\bdrop\s+(?:table|database)\b"
     r"|--no-verify\b"
-    r"|\b(?:curl|wget)\b[^\n]*\|\s*(?:ba|z|da)?sh\b"
     r"|\bmkfs(?:\.\w+)?\b"
     r"|\bdd\s+if="
     r"|\bformat\s+[a-z]:"
@@ -80,6 +90,9 @@ def classify_error(reason, provider="claude_cli"):
     is_gemini = provider == "gemini"
     is_anthropic_key = provider == "anthropic"
     name = "Gemini" if is_gemini else "Claude"
+    if re.search(r"credit balance|insufficient.?credit|insufficient_quota|billing|payment required|\b402\b", low):
+        return {"kind": "billing", "retryable": False,
+                "spoken": f"Your {name} API account is out of credits. Check your billing settings."}
     if re.search(r"quota|usage limit|session limit|rate.?limit|resource_exhausted|\b429\b", low):
         spoken = ("You've hit your Gemini rate limit. Try again in a moment." if is_gemini
                   else "You've hit your Anthropic API rate limit. Try again in a moment." if is_anthropic_key
@@ -93,7 +106,7 @@ def classify_error(reason, provider="claude_cli"):
                   else "Your Anthropic API key was rejected. Check your dot env or settings file." if is_anthropic_key
                   else "Claude isn't signed in. Run claude auth login.")
         return {"kind": "auth", "retryable": False, "spoken": spoken}
-    if re.search(r"network|econn|etimedout|\btimeout\b|socket|fetch failed|enotfound|dns|offline", low):
+    if re.search(r"network|econn|etimedout|timed ?out|\btimeout\b|socket|fetch failed|enotfound|gaierror|connection refused|winerror|unreachable|dns|offline", low):
         return {"kind": "network", "retryable": True,
                 "spoken": f"I couldn't reach {name}. Check your internet connection."}
     if re.search(r"abort|interrupt|cancel|sigint|sigterm|ctrl-?c|user (?:stopped|cancel)", low):
@@ -261,23 +274,24 @@ def tool_fingerprint(tool_name, tool_input):
         return None
 
 
-def full_tool_text(tool_name, tool_input):
-    """Full untruncated text of a tool call for risk classification (never truncated!)."""
+def full_tool_text(tool_name, tool_input, include_description=True):
+    """Full untruncated text of ALL tool_input fields (never truncated, catches custom MCP keys too)."""
     name = str(tool_name or "tool")
     if isinstance(tool_input, dict):
+        filtered = {k: v for k, v in tool_input.items() if include_description or str(k).lower() != "description"}
+        if not filtered:
+            return name
         parts = []
-        for key in ("command", "cmd", "script", "code", "file_path", "path", "pattern", "url", "query", "description"):
-            val = tool_input.get(key)
-            if isinstance(val, str) and val.strip():
-                parts.append(val)
-        if not parts and tool_input:
-            try:
-                parts.append(json.dumps(tool_input, sort_keys=True))
-            except (TypeError, ValueError):
-                parts.append(str(tool_input))
-        if parts:
-            return f"{name}: " + " ".join(parts)
-    elif isinstance(tool_input, str) and tool_input.strip():
+        for k, v in sorted(filtered.items()):
+            if isinstance(v, str) and v.strip():
+                parts.append(v)
+            elif v is not None:
+                try:
+                    parts.append(json.dumps(v, sort_keys=True))
+                except (TypeError, ValueError):
+                    parts.append(str(v))
+        return f"{name}: " + " ".join(parts)
+    if isinstance(tool_input, str) and tool_input.strip():
         return f"{name}: {tool_input}"
     return name
 
@@ -435,13 +449,15 @@ class Store:
         project = str(req.get("project") or "project")
         tool_name = str(req.get("tool_name") or "tool")
         tool_input = req.get("tool_input") or {}
-        full_text = full_tool_text(tool_name, tool_input)
+        full_text = full_tool_text(tool_name, tool_input, include_description=True)
+        match_text = full_tool_text(tool_name, tool_input, include_description=False)
         preview = str(req.get("preview") or preview_tool(tool_name, tool_input))
         fp = req.get("fingerprint") or tool_fingerprint(tool_name, tool_input)
-        # Always score risk on the FULL untruncated command/input (plus preview as fallback).
+        # Always score risk on the FULL untruncated tool_input (every key!) plus preview.
         risk = risk_level(full_text + "\n" + preview)
 
-        if self._auto_allowed(tool_name, full_text, risk):
+        # Auto-approve rules match ONLY executable tool inputs (never `description`).
+        if self._auto_allowed(tool_name, match_text, risk):
             self.log(f"agent bridge: auto-approved {source} ({project}): {preview}")
             return {"decision": "allow", "auto": True}
 
@@ -477,14 +493,26 @@ class Store:
         with self.lock:
             return bool(self.order)
 
-    def decide(self, decision, request_id=None):
-        """Approve or deny the latest pending agent permission. Returns spoken confirmation or None."""
+    def top_request_id(self):
+        """ID of the permission request currently displayed on screen, or None."""
+        with self.lock:
+            return self.order[-1] if self.order else None
+
+    def decide(self, decision, request_id=None, strict=False):
+        """Approve or deny a pending agent permission.
+
+        When strict=True and a newer request replaced `request_id` while the user was speaking,
+        refuse to blindly approve the new one and prompt the user to look again.
+        """
         if decision not in ("allow", "deny"):
             return None
         with self.lock:
-            rid = request_id if request_id in self.pending else (self.order[-1] if self.order else None)
-            if not rid:
+            if not self.order:
                 return None
+            if strict and request_id and self.order[-1] != request_id:
+                self._refresh_overlay()
+                return "A new request arrived. Check the screen and say allow or deny again."
+            rid = request_id if request_id in self.pending else self.order[-1]
             gate = self.pending.pop(rid)
             self.order.remove(rid)
             gate["decision"] = decision
@@ -532,7 +560,8 @@ _token = None
 
 class _ThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # Disable SO_REUSEADDR on Windows so another local process cannot share-bind the bridge port.
+    allow_reuse_address = (os.name != "nt")
 
     def server_bind(self):
         # Skip HTTPServer.server_bind()'s socket.getfqdn(), which triggers macOS's
@@ -649,6 +678,7 @@ def start_server(log=lambda m: None, port=None, notify=None, write_url=True):
         except OSError:
             pass
     threading.Thread(target=srv.serve_forever, daemon=True).start()
+    atexit.register(stop_server)
     log(f"agent bridge listening on {_url}")
     return _url
 
@@ -934,11 +964,13 @@ def _write_json_file(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     if os.path.exists(path):
         bak = path + ".talkdive.bak"
-        try:
-            with open(path, "rb") as src, open(bak, "wb") as dst:
-                dst.write(src.read())
-        except OSError:
-            pass
+        # Preserve the original pre-Talkdive backup rather than overwriting it on reinstall.
+        if not os.path.exists(bak):
+            try:
+                with open(path, "rb") as src, open(bak, "wb") as dst:
+                    dst.write(src.read())
+            except OSError:
+                pass
     tmp = path + ".talkdive.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)

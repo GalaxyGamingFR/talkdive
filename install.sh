@@ -54,8 +54,8 @@ echo "Installing Python dependencies..."
 venv/bin/python -m pip install --upgrade pip -q
 venv/bin/pip install -r requirements.txt
 
-# When piped (`curl ... | bash`), stdin is EOF; attach /dev/tty so interactive prompts work.
-if [ ! -t 0 ] && [ -r /dev/tty ]; then
+# When piped (`curl ... | bash`), stdin is EOF; attach /dev/tty only if a controlling terminal exists.
+if [ ! -t 0 ] && (: </dev/tty) 2>/dev/null; then
   venv/bin/python install.py "$@" </dev/tty
 else
   venv/bin/python install.py "$@"

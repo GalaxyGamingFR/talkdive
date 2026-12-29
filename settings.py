@@ -22,7 +22,7 @@ def reload():
 
 def path(name, default=None):
     """A path from the settings, relative to this folder unless it is a full one. ~ is the home folder."""
-    value = _own.get(name, default)
+    value = _own.get(name) or default
     return os.path.join(HERE, os.path.expanduser(value)) if value else None
 
 

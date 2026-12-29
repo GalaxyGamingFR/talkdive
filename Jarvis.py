@@ -16,13 +16,13 @@ import agents, api_brain, callcheck, dictate, lines, orders, overlay, pc, reel, 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _V3 = os.path.join(HERE, "model-parakeet-v3")
 BIG = settings.path("asr_model") or (_V3 if os.path.exists(os.path.join(_V3, "tokens.txt")) else os.path.join(HERE, "model-parakeet"))
-CLAUDE = settings.path("claude", system.CLAUDE)
+CLAUDE = settings.path("claude") or settings.path("claude", system.CLAUDE)
 ACCOUNT = settings.path("claude_config_dir")  # another signed-in Claude Code account, or None for the usual one
 MODEL, EFFORT = settings.get("model") or "claude-sonnet-5-6", "low"
 QUICK = settings.get("quick_model") or "claude-haiku-5-5"  # answers in half the time, for requests that are simple(); it hands over what it can't do
 API_MODEL = settings.get("api_model") or "claude-sonnet-4-6"
 API_QUICK = settings.get("api_quick_model") or "claude-haiku-4-5"
-GEMINI_MODEL = settings.get("gemini_model") or "gemini-3.5-flash"
+GEMINI_MODEL = settings.get("gemini_model") or "gemini-3.6-flash"
 GEMINI_QUICK = settings.get("gemini_quick_model") or "gemini-3.5-flash-lite"
 MEMORY = 3600          # a session this recently used is continued, so "it" and "that" still make sense
 RATE = 16000
@@ -65,7 +65,7 @@ OPEN = re.compile(r"^(?:can you |could you |please )*(?:open|launch|start)(?: up
 AGENT_ALLOW = re.compile(r"^(?:(?:yes|yeah|ok|okay|please)\s+)*(?:allow|approve)(?: (?:it|that|this|them|the command|the request))?(?: please| now)?$", re.I)
 AGENT_DENY = re.compile(r"^(?:(?:no|please)\s+)*(?:deny|reject|block|refuse|don'?t allow)(?: (?:it|that|this|them|the command|the request))?(?: please| now)?$", re.I)
 AGENT_STATUS = re.compile(r"^(?:(?:can you |please )*(?:check |show |tell me )?(?:my )?(?:coding )?agents?(?: status)?|what are my agents doing|are any agents waiting|any agents? (?:running|waiting|done))$", re.I)
-CLAUDE_USAGE = re.compile(r"^(?:(?:can you |please )*(?:check |show |what'?s |what is )?(?:my )?(?:claude|cloud|clawd) (?:usage|limits?|quota)|how much (?:claude|cloud|clawd) (?:usage|quota|limit) (?:do i have|is) left)$", re.I)
+CLAUDE_USAGE = re.compile(r"^(?:(?:can you |please )*(?:check |show |what'?s |what is )?(?:my )?(?:claude|cloud|clawd|clot) (?:usage|limits?|quota)|how much (?:claude|cloud|clawd|clot) (?:usage|quota|limit) (?:do i have|is) left)$", re.I)
 DICTATE = re.compile(r"^(?:(?:can you |please )*(?:dictate|write out|type out)\b[\s,:;.-]+)(.+)$", re.I)
 LAST_DICTATION = re.compile(r"^(?:(?:can you |please )*(?:paste |insert |retype )?(?:my )?last dictation)$", re.I)
 
@@ -192,6 +192,8 @@ class Recording:
         self.text = None       # transcript of everything so far, or None after new speech
         self.longest = 180     # seconds; less during a call, where the talking may never pause
         self.leave = None      # how these words end the session, see leaving()
+        st = agents.store()
+        self.pending_request_id = st.top_request_id() if st else None  # snapshot shown prompt at speech start
 
     def feed(self, block):
         self.audio.append(block)
@@ -225,9 +227,10 @@ class Recording:
             return "" if self.quiet > self.patience else None
         if BYE.search(self.text) or STOP.match(words):
             return words
-        # People pause and restart in the middle of sentences, so leave room for that. Opening an app is safe at once.
+        # People pause and restart in the middle of sentences, so leave room for that. Multi-sentence dictation waits 2 s.
         whole = self.text.rstrip().endswith((".", "?", "!"))
-        enough = (0.6 if orders.match(words) or local_command(words) else 3.0 if LONG.search(words) else 2.0 if OPEN_ENDED.search(words) or not whole
+        enough = (2.0 if DICTATE.match(words) else 0.6 if orders.match(words) or local_command(words)
+                  else 3.0 if LONG.search(words) else 2.0 if OPEN_ENDED.search(words) or not whole
                   else 0.6 if OPEN.match(words) else 1.0)
         return words if self.quiet > enough - 0.01 else None
 
@@ -260,7 +263,7 @@ class Recording:
     def ready_part(self):
         """The next finished part of an unfinished sentence, heard the same way twice, or None."""
         text = self.partial
-        if not self.early or not text or LONG.search(text):
+        if not self.early or not text or LONG.search(text) or local_command(text):
             return None
         breaks = list(NEXT.finditer(text))
         part = text[:breaks[-1].start()].strip(" ,.!?") if breaks else ""
@@ -392,12 +395,16 @@ class Brain:
                 env["CLAUDE_CONFIG_DIR"] = ACCOUNT
             python = sys.executable.replace("pythonw.exe", "python.exe")
             mcp = {"mcpServers": {"pc": {"command": python, "args": [TOOLS]}}}
+            # Pass system prompt via file so Windows .cmd shims (npm-installed Claude Code) never truncate at newlines.
+            prompt_file = os.path.join(HERE, "prompt.runtime.md")
+            with open(prompt_file, "w", encoding="utf-8") as f:
+                f.write(settings.prompt())
             args = [CLAUDE, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
                     "--include-partial-messages", "--replay-user-messages",
                     "--model", MODEL, "--effort", EFFORT, "--setting-sources", "", "--strict-mcp-config",
                     "--mcp-config", json.dumps(mcp), "--tools", "WebSearch", "--allowedTools", "mcp__pc,WebSearch",
                     "--permission-mode", "dontAsk", "--disable-slash-commands",
-                    "--system-prompt", settings.prompt()]
+                    "--system-prompt-file", prompt_file]
             if self.id and time.time() - self.used < MEMORY:
                 args += ["--resume", self.id]
             self.busy, self.turn, self.later = False, None, None
@@ -894,7 +901,7 @@ def listen(ears, brain, det, hops, wants_dictation, noise, mute, call):
                     brain.log(f"could not start early: {type(e).__name__} {e}")
                     brain.drop()
             continue
-        given, done, leave = rec.given, [d for d in rec.done if d], rec.leave
+        given, done, leave, pending_id = rec.given, [d for d in rec.done if d], rec.leave, rec.pending_request_id
         brain.quiet_since = time.time() - rec.quiet
         right = brain.guessed is not None and not leave and same(words, brain.guessed)
         if not right:
@@ -923,10 +930,10 @@ def listen(ears, brain, det, hops, wants_dictation, noise, mute, call):
             overlay.show("working", words)
             brain.confirm()
         else:
-            run(words, brain, given=given, done=done)
+            run(words, brain, given=given, done=done, pending_request_id=pending_id)
 
 
-def run(words, brain, talking=False, given="", done=()):
+def run(words, brain, talking=False, given="", done=(), pending_request_id=None):
     """Carry out a request, or with `talking` the first part of one. Returns what was already done, if anything."""
     if STOP.match(words):
         return brain.interrupt()
@@ -939,12 +946,12 @@ def run(words, brain, talking=False, given="", done=()):
             st = agents.store()
             if st and st.has_pending():
                 if AGENT_ALLOW.fullmatch(clean):
-                    spoken = st.decide("allow")
+                    spoken = st.decide("allow", request_id=pending_request_id, strict=(pending_request_id is not None))
                     if spoken:
                         background(brain.say, spoken)
                         return spoken
                 if AGENT_DENY.fullmatch(clean):
-                    spoken = st.decide("deny")
+                    spoken = st.decide("deny", request_id=pending_request_id, strict=(pending_request_id is not None))
                     if spoken:
                         background(brain.say, spoken)
                         return spoken
